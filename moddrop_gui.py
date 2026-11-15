@@ -1,0 +1,2736 @@
+"""ModDrop - the window. All transfer logic lives in mod_core.py."""
+from __future__ import annotations
+
+import collections
+import ftplib
+import os
+import posixpath
+import queue
+import string
+import sys
+import threading
+import time
+import traceback
+import tkinter as tk
+import tkinter.font as tkfont
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import customtkinter as ctk
+from PIL import ImageTk
+
+import mod_core as core
+import mod_sites
+import mod_sync as sy
+import mod_tools as mt
+import moddrop_theme as th
+from moddrop_dialogs import EditingDialog, PreviewWindow, SiteManagerDialog, SyncDialog, master_dialog
+from moddrop_widgets import (Icons, Pane, Segmented, Toasts, Tooltip, apply_tree_style, choose, prompt, Dialog,
+                             conflict_dialog)
+
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+    _HAVE_DND = True
+except Exception:
+    TkinterDnD = None
+    DND_FILES = 'DND_Files'
+    _HAVE_DND = False
+
+_BASES = (ctk.CTk,) + ((TkinterDnD.DnDWrapper,) if _HAVE_DND else ())
+
+HINTS = {
+    'Custom': '',
+    '7 Days to Die (Host Havoc)': 'Host Havoc: copy the address from the “FTP Info” box in your Game Control Panel '
+                                  '(like 167.114.172.201:8821) and paste it above. The port fills itself in. Login = '
+                                  'your panel username and password. Panel says “SFTP Info”? Paste it with sftp:// '
+                                  'in front.',
+    '7 Days to Die (other host)': "Copy the address, port, username and password from your host's panel. Mods go in "
+                                  'the “Mods” folder at the top of the server.',
+}
+CONFLICT_LABELS = {'Always ask': 'ask', 'Overwrite': 'overwrite', 'Skip': 'skip', 'Overwrite if newer': 'newer'}
+CONFLICT_NAMES = {v: k for k, v in CONFLICT_LABELS.items()}
+DEFAULT_SETTINGS = {'appearance': 'dark', 'game_mods': False, 'reopen_last': False, 'workers': core.DEFAULT_WORKERS,
+                    'skip_junk': True, 'conflict': 'ask'}
+
+
+def fmt_speed(bps: float) -> str:
+    return f'{bps / 1048576:.1f} MB/s' if bps >= 1048576 else f'{bps / 1024:.0f} KB/s'
+
+
+def fmt_eta(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f'{h}:{m:02d}:{s:02d}' if h else f'{m}:{s:02d}'
+
+
+def elide(text: str, n: int = 52) -> str:
+    return text if len(text) <= n else '…' + text[-(n - 1):]
+
+
+class UiReporter(core.Reporter):
+    """Thread-safe bridge: worker thread -> Tk main thread (throttled). Bound to ONE tab (session)."""
+    def __init__(self, app, sess=None):
+        self.app = app
+        self.sess = sess or app.sess
+        self._t_files = {}
+        self._t_over = 0.0
+
+    def _post(self, fn):
+        self.app.post(fn, self.sess)
+
+    def log(self, message):
+        self._post(lambda m=message: self.sess.transfers.log(m))
+
+    def file_event(self, name, status, size):
+        self._post(lambda: self.sess.transfers.file_event(name, status, size))
+
+    def file_progress(self, name, done, total):
+        now = time.time()
+        # at most ~10 updates a second per file; the last one always goes through
+        if done < total and now - self._t_files.get(name, 0.0) < 0.1:
+            return
+        if done >= total:
+            self._t_files.pop(name, None)
+        else:
+            self._t_files[name] = now
+        self._post(lambda: self.sess.transfers.file_progress(name, done, total))
+
+    def overall_progress(self, done, total, files_done, files_total):
+        now = time.time()
+        if done < total and now - self._t_over < 0.06:
+            return
+        self._t_over = now
+        self._post(lambda: self.sess.transfers.overall(done, total, files_done, files_total))
+
+    def scan_progress(self, folders, files, current, skipped):
+        self._post(lambda: self.sess.transfers.scan_progress(folders, files, current, skipped))
+
+    def scan_done(self, folders, files, skipped):
+        self._post(lambda: self.sess.transfers.scan_done(folders, files, skipped))
+
+    def connections(self, active, wanted):
+        self._post(lambda: self.sess.transfers.set_connections(active, wanted))
+
+
+class TransferPanel(ctk.CTkFrame):
+    MAX_ROWS = 30
+
+    def __init__(self, app, sess=None):
+        super().__init__(app, fg_color=th.PANEL, corner_radius=16, border_width=1, border_color=th.BORDER)
+        self.app = app
+        self.sess = sess
+        self.rows = collections.OrderedDict()
+        self.current = None
+        self.samples = collections.deque(maxlen=80)
+        self.expanded = True
+        self.active = False
+        self.scanning = False
+        self.conns = (0, 0)
+        self.queued = collections.OrderedDict()
+        self._q_after = None
+        self.columnconfigure(0, weight=1)
+
+        head = ctk.CTkFrame(self, fg_color='transparent')
+        head.grid(row=0, column=0, sticky='ew', padx=14, pady=(10, 4))
+        self.tabs = Segmented(head, app, ['Transfers', 'Log'], command=self._tab, height=32, width=92)
+        self.tabs.set('Transfers')
+        self.tabs.pack(side='left')
+        self.collapse_btn = ctk.CTkButton(head, text='', width=34, height=30, corner_radius=9, fg_color='transparent',
+                                          hover_color=th.PANEL3, image=app.icons.glyph('chev_down', 17),
+                                          command=self.toggle)
+        self.collapse_btn.pack(side='right')
+        Tooltip(self.collapse_btn, 'Collapse / expand')
+        self.delete_sw = ctk.CTkSwitch(head, text='Delete extras', variable=app.v_delete, font=app.f_small,
+                                       progress_color=th.RUST, text_color=th.MUTED, switch_width=34, switch_height=17,
+                                       command=app.on_delete_toggle)
+        self.delete_sw.pack(side='right', padx=(8, 12))
+        self.sync_sw = ctk.CTkSwitch(head, text='Sync mode', variable=app.v_sync, font=app.f_small,
+                                     progress_color=th.ACCENT, text_color=th.MUTED, switch_width=34, switch_height=17,
+                                     command=app.on_sync_toggle)
+        self.sync_sw.pack(side='right', padx=8)
+        self.sync_btn = ctk.CTkButton(head, text='Sync folders…', height=30, corner_radius=9, font=app.f_small,
+                                      fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                                      image=app.icons.glyph('sync', 15), compound='left', command=app.open_sync)
+        self.sync_btn.pack(side='right', padx=(8, 4))
+        Tooltip(self.sync_btn, 'Compare a PC folder with a server folder, see what would change, then sync')
+        Tooltip(self.sync_sw, 'Skip files that are already on the server (same size and date)')
+        Tooltip(self.delete_sw, 'Sync mode only: also remove server files that are not on your PC (asks first)')
+
+        self.body = ctk.CTkFrame(self, fg_color='transparent')
+        self.body.grid(row=1, column=0, sticky='nsew', padx=14, pady=(0, 12))
+        self.body.columnconfigure(0, weight=1)
+
+        # transfers view
+        self.tview = ctk.CTkFrame(self.body, fg_color='transparent')
+        self.tview.grid(row=0, column=0, sticky='nsew')
+        self.tview.columnconfigure(0, weight=1)
+        top = ctk.CTkFrame(self.tview, fg_color='transparent')
+        top.grid(row=0, column=0, sticky='ew')
+        top.columnconfigure(0, weight=1)
+        self.stats = ctk.CTkLabel(top, text='Idle', font=app.f_base, text_color=th.TEXT, anchor='w')
+        self.stats.grid(row=0, column=0, sticky='w')
+        self.cancel_btn = ctk.CTkButton(top, text='Cancel', width=84, height=28, corner_radius=9, font=app.f_bold,
+                                        fg_color='transparent', border_width=1, border_color=th.DANGER,
+                                        text_color=th.DANGER, hover_color=th.PANEL3, state='disabled',
+                                        command=app.cancel_job)
+        self.cancel_btn.grid(row=0, column=2, rowspan=2, padx=(12, 0))
+        self.retry_btn = ctk.CTkButton(top, text='Retry failed', width=110, height=28, corner_radius=9,
+                                       font=app.f_bold, fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER,
+                                       text_color=th.ACCENT_TEXT, command=self._do_retry)
+        self.retry_btn.grid(row=0, column=1, rowspan=2, padx=(12, 0))
+        self.retry_btn.grid_remove()
+        self._retry_cb = None
+        self.failed_count = 0
+        self.over_bar = ctk.CTkProgressBar(top, height=10, corner_radius=5, progress_color=th.ACCENT,
+                                           fg_color=th.PANEL3)
+        self.over_bar.set(0)
+        self.over_bar.grid(row=1, column=0, sticky='ew', pady=(6, 6))
+        self.scan_lbl = ctk.CTkLabel(self.tview, text='', font=app.f_small, text_color=th.MUTED, anchor='w',
+                                     justify='left')
+        self.scan_lbl.grid(row=1, column=0, sticky='ew', pady=(0, 4))
+        self.scan_lbl.grid_remove()
+        self.list = ctk.CTkScrollableFrame(self.tview, height=150, fg_color=th.PANEL2, corner_radius=10)
+        self.list.grid(row=2, column=0, sticky='ew')
+        # waiting files: a few compact lines at the bottom of the list
+        self.qbox = ctk.CTkFrame(self.list, fg_color='transparent')
+        self.qlabels = [ctk.CTkLabel(self.qbox, text='', font=app.f_small, text_color=th.MUTED, anchor='w')
+                        for _ in range(4)]
+        self.qmore = ctk.CTkLabel(self.qbox, text='', font=app.f_small, text_color=th.MUTED, anchor='w')
+        self.idle_lbl = ctk.CTkLabel(self.list, text='Nothing yet. Drag files or folders from the left pane onto the '
+                                                     'server, or select them and press Ctrl+U.',
+                                     font=app.f_small, text_color=th.MUTED)
+        self.idle_lbl.pack(pady=24)
+        # "resume unfinished transfer" bar
+        self.resume_bar = ctk.CTkFrame(self.tview, fg_color=th.PANEL3, corner_radius=10)
+        self.resume_lbl = ctk.CTkLabel(self.resume_bar, text='', font=app.f_small, text_color=th.TEXT, anchor='w')
+        self.resume_lbl.pack(side='left', padx=12, pady=6)
+        self.resume_dismiss = ctk.CTkButton(self.resume_bar, text='Dismiss', width=70, height=26, corner_radius=8,
+                                            font=app.f_small, fg_color='transparent', hover_color=th.BORDER,
+                                            text_color=th.MUTED)
+        self.resume_dismiss.pack(side='right', padx=(0, 8))
+        self.resume_btn = ctk.CTkButton(self.resume_bar, text='Resume', width=80, height=26, corner_radius=8,
+                                        font=app.f_bold, fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER,
+                                        text_color=th.ACCENT_TEXT)
+        self.resume_btn.pack(side='right', padx=4)
+
+        # log view
+        self.lview = ctk.CTkFrame(self.body, fg_color='transparent')
+        self.log_box = ctk.CTkTextbox(self.lview, height=150, fg_color=th.PANEL2, text_color=th.TEXT,
+                                      font=app.f_mono, corner_radius=10, wrap='word')
+        self.log_box.pack(fill='both', expand=True)
+        self.log_box.configure(state='disabled')
+
+    def _tab(self, which):
+        if which == 'Log':
+            self.tview.grid_remove()
+            self.lview.grid(row=0, column=0, sticky='nsew')
+        else:
+            self.lview.grid_remove()
+            self.tview.grid(row=0, column=0, sticky='nsew')
+        if not self.expanded:
+            self.toggle()
+
+    def toggle(self):
+        self.expanded = not self.expanded
+        if self.expanded:
+            self.body.grid(row=1, column=0, sticky='nsew', padx=14, pady=(0, 12))
+        else:
+            self.body.grid_remove()
+        self.collapse_btn.configure(image=self.app.icons.glyph('chev_down' if self.expanded else 'chev_up', 17))
+
+    def show_transfers(self):
+        self.tabs.set('Transfers')
+        self._tab('Transfers')
+
+    def _clear_rows(self):
+        for w in list(self.list.winfo_children()):
+            if w is not self.idle_lbl and w is not self.qbox:
+                w.destroy()
+        self.rows.clear()
+        self.idle_lbl.pack_forget()
+        self.qbox.pack_forget()
+
+    def scan_progress(self, folders, files, current, skipped):
+        if not self.active:
+            return
+        self.scanning = True
+        junk = f'  ·  {skipped} junk skipped' if skipped else ''
+        self.scan_lbl.configure(text=f"Scanning…  {folders} folder{'s' if folders != 1 else ''}, "
+                                     f"{files} file{'s' if files != 1 else ''} found{junk}\n"
+                                     f'(current: {elide(current, 78)})', text_color=th.TEXT)
+        self.scan_lbl.grid()
+
+    def scan_done(self, folders, files, skipped):
+        self.scanning = False
+        junk = (f"  ·  {skipped} junk item{'s' if skipped != 1 else ''} skipped (.git, Thumbs.db …)"
+                if skipped else '')
+        self.scan_lbl.configure(text=f"Scan complete: {folders} folder{'s' if folders != 1 else ''}, "
+                                     f"{files} file{'s' if files != 1 else ''}{junk}", text_color=th.MUTED)
+        self.scan_lbl.grid()
+
+    def set_connections(self, active, wanted):
+        self.conns = (active, wanted)
+
+    def queue_add(self, name, size):
+        self.queued[name] = size
+        self._schedule_queue()
+
+    def _schedule_queue(self):
+        if self._q_after is None:
+            self._q_after = self.after(200, self._draw_queue)
+
+    def _draw_queue(self):
+        self._q_after = None
+        for lb in self.qlabels:
+            lb.pack_forget()
+        self.qmore.pack_forget()
+        if not self.queued:
+            self.qbox.pack_forget()
+            return
+        self.qbox.pack(side='bottom', fill='x', pady=(2, 2))
+        names = list(self.queued.items())[:len(self.qlabels)]
+        for lb, (n, sz) in zip(self.qlabels, names):
+            lb.configure(text=f'   ○  {elide(n, 60)}   ·   {core.human_size(sz)}  ·  queued')
+            lb.pack(fill='x')
+        more = len(self.queued) - len(names)
+        if more > 0:
+            self.qmore.configure(text=f'   + {more} more waiting …')
+            self.qmore.pack(fill='x')
+
+    def show_resume(self, text: str, on_resume, on_dismiss):
+        self.resume_lbl.configure(text=text)
+        self.resume_btn.configure(command=lambda: (self.hide_resume(), on_resume()))
+        self.resume_dismiss.configure(command=lambda: (self.hide_resume(), on_dismiss()))
+        self.resume_bar.grid(row=3, column=0, sticky='ew', pady=(6, 0))
+
+    def hide_resume(self):
+        self.resume_bar.grid_remove()
+
+    def show_retry(self, n: int, cb):
+        self._retry_cb = cb
+        self.retry_btn.configure(text=f'Retry failed ({n})')
+        self.retry_btn.grid()
+
+    def hide_retry(self):
+        self._retry_cb = None
+        self.retry_btn.grid_remove()
+
+    def _do_retry(self):
+        cb, self._retry_cb = self._retry_cb, None
+        self.hide_retry()
+        if cb:
+            cb()
+
+    def show_failures(self, failed: List[Tuple[str, str]], limit: int = 40):
+        """After a batch: replace the (rolling) row list with every file that failed and why."""
+        self._clear_rows()
+        for name, msg in failed[:limit]:
+            row = self._make_row('FAILED  ' + name, 0)
+            row['icon'].configure(image=self.app.icons.glyph('x', 14, color='#f87171'))
+            row['info'].configure(text=elide(msg, 60), text_color='#f87171', width=330)
+            row['bar'].configure(progress_color=th.DANGER)
+            row['bar'].set(1)
+            row['state'] = 'failed'
+        if len(failed) > limit:
+            ctk.CTkLabel(self.list, text=f'… and {len(failed) - limit} more - the Log tab lists all of them.',
+                         font=self.app.f_small, text_color=th.MUTED).pack(pady=4)
+
+    def log(self, msg: str):
+        self.log_box.configure(state='normal')
+        self.log_box.insert('end', f"{time.strftime('%H:%M:%S')}  {msg}\n")
+        # keep the log from growing without end
+        try:
+            if int(self.log_box.index('end-1c').split('.')[0]) > 6000:
+                self.log_box.delete('1.0', '1500.0')
+        except Exception:
+            pass
+        self.log_box.see('end')
+        self.log_box.configure(state='disabled')
+
+    def begin(self, title: str):
+        self.active = True
+        self.samples.clear()
+        self.current = None
+        self.failed_count = 0
+        self.hide_retry()
+        self._clear_rows()
+        self.queued.clear()
+        self.scanning = False
+        self.conns = (0, 0)
+        self.scan_lbl.grid_remove()
+        self.over_bar.configure(progress_color=th.ACCENT)
+        self.over_bar.set(0)
+        self.stats.configure(text=f'{title} …', text_color=th.TEXT)
+        self.cancel_btn.configure(state='normal', border_color=th.DANGER, text_color=th.DANGER)
+        self.t0 = time.time()
+        self.show_transfers()
+
+    def end(self, summary: str, ok: bool):
+        self.active = False
+        self.cancel_btn.configure(state='disabled', border_color=th.BORDER, text_color=th.MUTED)
+        self.stats.configure(text=summary, text_color=th.ACCENT if ok else th.DANGER)
+        if ok:
+            self.over_bar.set(1)
+        else:
+            self.over_bar.configure(progress_color=th.DANGER)
+
+    def _make_row(self, name: str, size: int) -> dict:
+        f = ctk.CTkFrame(self.list, fg_color='transparent', height=34)
+        f.columnconfigure(1, weight=1)
+        icon = ctk.CTkLabel(f, text='', width=22, image=self.app.icons.glyph('chev_right', 14, color='#a3e635'))
+        icon.grid(row=0, column=0, padx=(6, 6), pady=(5, 0))
+        nm = ctk.CTkLabel(f, text=elide(name), font=self.app.f_small, text_color=th.TEXT, anchor='w')
+        nm.grid(row=0, column=1, sticky='w', pady=(5, 0))
+        info = ctk.CTkLabel(f, text='', font=self.app.f_small, text_color=th.MUTED, anchor='e', width=190)
+        info.grid(row=0, column=2, padx=(6, 8), pady=(5, 0))
+        bar = ctk.CTkProgressBar(f, height=5, corner_radius=3, progress_color=th.ACCENT, fg_color=th.PANEL3)
+        bar.set(0)
+        bar.grid(row=1, column=0, columnspan=3, sticky='ew', padx=8, pady=(2, 5))
+        newest = next(reversed(self.rows.values()))['frame'] if self.rows else None
+        f.pack(fill='x', before=newest) if newest is not None else f.pack(fill='x')
+        row = dict(frame=f, icon=icon, name=nm, info=info, bar=bar, size=size, t0=time.time(), state='run')
+        self.rows[name] = row
+        while len(self.rows) > self.MAX_ROWS:
+            old = next((k for k, v in self.rows.items() if v['state'] != 'run' and v is not row), None)
+            if old is None:
+                break
+            self.rows.pop(old)['frame'].destroy()
+        return row
+
+    def file_event(self, name, status, size):
+        if status == 'queued':
+            self.queue_add(name, size)
+            return
+        if status in ('start', 'skipped', 'done', 'failed') and name in self.queued:
+            self.queued.pop(name, None)
+            self._schedule_queue()
+        if status == 'start':
+            self.current = name
+            r = self.rows.get(name) or self._make_row(name, size)
+            r['info'].configure(text='starting…')
+        elif status in ('done', 'skipped', 'failed'):
+            r = self.rows.get(name) or self._make_row(name, size)
+            glyph, col, label = {'done': ('check', '#4ade80', f'done · {core.human_size(size)}'),
+                                 'skipped': ('check', '#8c9890', 'skipped'),
+                                 'failed': ('x', '#f87171', 'failed')}[status]
+            r['icon'].configure(image=self.app.icons.glyph(glyph, 14, color=col))
+            r['info'].configure(text=label, text_color=col)
+            r['bar'].set(1 if status != 'failed' else r['bar'].get())
+            if status == 'skipped':
+                r['bar'].configure(progress_color='#5d6a62')
+            if status == 'failed':
+                r['bar'].configure(progress_color=th.DANGER)
+            r['state'] = status
+            if status == 'failed':
+                self.failed_count += 1
+
+    def file_progress(self, name, done, total):
+        r = self.rows.get(name)
+        if r is None:
+            r = self._make_row(name, total)
+        if r['state'] != 'run':
+            return
+        r['bar'].set(done / total if total else 1)
+        el = max(time.time() - r['t0'], 0.001)
+        r['info'].configure(text=f'{core.human_size(done)} / {core.human_size(total)} · {fmt_speed(done / el)}')
+
+    def overall(self, done, total, files_done, files_total):
+        now = time.time()
+        self.samples.append((now, done))
+        self.over_bar.set(done / total if total else 0)
+        speed = 0.0
+        while len(self.samples) > 2 and now - self.samples[0][0] > 4:
+            self.samples.popleft()
+        if len(self.samples) >= 2:
+            dt = self.samples[-1][0] - self.samples[0][0]
+            if dt > 0.05:
+                speed = (self.samples[-1][1] - self.samples[0][1]) / dt
+        eta = (total - done) / speed if speed > 1 else 0
+        plus = '+' if self.scanning else ''
+        txt = f'{files_done} / {files_total}{plus} files  ·  {core.human_size(done)} of {core.human_size(total)}{plus}'
+        if speed > 1 and done < total:
+            txt += f'  ·  {fmt_speed(speed)} combined'
+            if not self.scanning:
+                txt += f'  ·  ETA {fmt_eta(eta)}'
+        if self.active and self.conns[0] > 1:
+            txt += f'  ·  {self.conns[0]} connections'
+        if self.failed_count:
+            txt += f'  ·  {self.failed_count} failed'
+        self.stats.configure(text=txt, text_color=th.TEXT)
+
+
+class ConnectCard(ctk.CTkFrame):
+    def __init__(self, app, sess):
+        super().__init__(app, fg_color=th.PANEL, corner_radius=20, border_width=1, border_color=th.ACCENT, width=560)
+        self.app = app
+        self.sess = sess
+        self.pack_propagate(True)
+        pad = dict(padx=26)
+        top = ctk.CTkFrame(self, fg_color='transparent')
+        top.pack(fill='x', padx=26, pady=(22, 0))
+        ctk.CTkLabel(top, text='', image=ctk.CTkImage(th.draw_logo(96), size=(44, 44))).pack(side='left')
+        tt = ctk.CTkFrame(top, fg_color='transparent')
+        tt.pack(side='left', padx=14)
+        ctk.CTkLabel(tt, text='Quick connect', font=app.f_title, text_color=th.TEXT, anchor='w').pack(anchor='w')
+        ctk.CTkLabel(tt, text="Paste the FTP/SFTP address from your host's panel and go.", font=app.f_small,
+                     text_color=th.MUTED, anchor='w').pack(anchor='w')
+        self.close_btn = ctk.CTkButton(top, text='', width=32, height=32, corner_radius=9, fg_color='transparent',
+                                       hover_color=th.PANEL3, image=app.icons.glyph('x', 16), command=app.hide_card)
+        self.close_btn.pack(side='right', anchor='n')
+
+        ctk.CTkLabel(self, text='PRESET  (optional)', font=app.f_tiny, text_color=th.MUTED,
+                     anchor='w').pack(fill='x', pady=(16, 2), **pad)
+        self.preset = ctk.CTkOptionMenu(self, values=list(core.PRESETS), variable=sess.v_preset, height=36,
+                                        corner_radius=10, font=app.f_base, dropdown_font=app.f_base,
+                                        fg_color=th.PANEL2, button_color=th.PANEL3, button_hover_color=th.BORDER,
+                                        text_color=th.TEXT, dropdown_fg_color=th.PANEL2,
+                                        dropdown_hover_color=th.PANEL3, dropdown_text_color=th.TEXT,
+                                        command=lambda v: app.apply_preset())
+        self.preset.pack(fill='x', **pad)
+
+        ctk.CTkLabel(self, text='HOST  (paste ip:port or sftp://ip:port)', font=app.f_tiny, text_color=th.MUTED,
+                     anchor='w').pack(fill='x', pady=(12, 2), **pad)
+        self.host = ctk.CTkEntry(self, textvariable=sess.v_host, height=40, corner_radius=10, font=app.f_mono,
+                                 fg_color=th.PANEL2, border_color=th.BORDER,
+                                 placeholder_text='167.114.172.201:8821')
+        self.host.pack(fill='x', **pad)
+        self.host.bind('<FocusOut>', lambda e: app.normalize_host())
+        self.host.bind('<<Paste>>', lambda e: self.after(60, app.normalize_host))
+        self.hint = ctk.CTkLabel(self, text='', font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
+                                 wraplength=500)
+        self.hint.pack(fill='x', pady=(4, 0), **pad)
+
+        row = ctk.CTkFrame(self, fg_color='transparent')
+        row.pack(fill='x', pady=(10, 0), **pad)
+        left = ctk.CTkFrame(row, fg_color='transparent')
+        left.pack(side='left')
+        ctk.CTkLabel(left, text='PROTOCOL', font=app.f_tiny, text_color=th.MUTED, anchor='w').pack(anchor='w')
+        self.proto = Segmented(left, app, core.PROTOCOLS, variable=sess.v_proto, height=36, width=84,
+                               command=lambda v: app.on_protocol_change())
+        self.proto.pack(anchor='w', pady=(2, 0))
+        right = ctk.CTkFrame(row, fg_color='transparent')
+        right.pack(side='right')
+        ctk.CTkLabel(right, text='PORT', font=app.f_tiny, text_color=th.MUTED, anchor='w').pack(anchor='w')
+        ctk.CTkEntry(right, textvariable=sess.v_port, width=96, height=34, corner_radius=10, font=app.f_mono,
+                     fg_color=th.PANEL2, border_color=th.BORDER).pack(anchor='w', pady=(2, 0))
+
+        cols = ctk.CTkFrame(self, fg_color='transparent')
+        cols.pack(fill='x', pady=(10, 0), **pad)
+        cols.columnconfigure((0, 1), weight=1, uniform='c')
+        for i, (label, var, show) in enumerate((('USERNAME', sess.v_user, ''), ('PASSWORD', sess.v_pass, '•'))):
+            f = ctk.CTkFrame(cols, fg_color='transparent')
+            f.grid(row=0, column=i, sticky='ew', padx=(0, 8) if i == 0 else (8, 0))
+            ctk.CTkLabel(f, text=label, font=app.f_tiny, text_color=th.MUTED, anchor='w').pack(fill='x')
+            e = ctk.CTkEntry(f, textvariable=var, height=38, corner_radius=10, font=app.f_base, show=show,
+                             fg_color=th.PANEL2, border_color=th.BORDER)
+            e.pack(fill='x', pady=(2, 0))
+            e.bind('<Return>', lambda ev: app.connect())
+            if i == 1:
+                self.pass_entry = e
+
+        opts = ctk.CTkFrame(self, fg_color='transparent')
+        opts.pack(fill='x', pady=(12, 0), **pad)
+        ctk.CTkCheckBox(opts, text='Save as site:', variable=sess.v_save_profile, font=app.f_small,
+                        fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER, text_color=th.TEXT,
+                        checkmark_color=th.ACCENT_TEXT, checkbox_width=20, checkbox_height=20,
+                        corner_radius=6).pack(side='left')
+        ctk.CTkEntry(opts, textvariable=sess.v_profile_name, width=190, height=30, corner_radius=8,
+                     font=app.f_small, fg_color=th.PANEL2, border_color=th.BORDER,
+                     placeholder_text='My server').pack(side='left', padx=(8, 0))
+        self.savepw = ctk.CTkCheckBox(opts, text='Remember password (encrypted)', variable=sess.v_save_pw,
+                                      font=app.f_small, fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER,
+                                      text_color=th.MUTED, checkmark_color=th.ACCENT_TEXT, checkbox_width=20,
+                                      checkbox_height=20, corner_radius=6, command=app.on_save_pw_toggle)
+        self.savepw.pack(side='right')
+
+        self.msg = ctk.CTkLabel(self, text='', font=app.f_small, anchor='w', justify='left', wraplength=500,
+                                text_color=th.MUTED)
+        self.msg.pack(fill='x', pady=(10, 0), **pad)
+        btns = ctk.CTkFrame(self, fg_color='transparent')
+        btns.pack(fill='x', pady=(8, 24), **pad)
+        self.connect_btn = ctk.CTkButton(btns, text='Connect', height=42, corner_radius=12, font=app.f_head,
+                                         fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT,
+                                         image=app.icons.glyph('plug', 18, on_accent=True), compound='left',
+                                         command=app.connect)
+        self.connect_btn.pack(side='right')
+        self.test_btn = ctk.CTkButton(btns, text='Test connection', height=42, corner_radius=12, font=app.f_bold,
+                                      fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                                      command=app.test_conn)
+        self.test_btn.pack(side='right', padx=(0, 10))
+        self.sites_btn = ctk.CTkButton(btns, text='Sites…', height=42, corner_radius=12, font=app.f_bold,
+                                       fg_color='transparent', border_width=1, border_color=th.BORDER,
+                                       hover_color=th.PANEL3, text_color=th.TEXT, image=app.icons.glyph('sites', 17),
+                                       compound='left', command=app.open_site_manager)
+        self.sites_btn.pack(side='left')
+
+    def set_message(self, text: str, kind: str = 'info'):
+        col = {'info': th.MUTED, 'ok': th.OK, 'error': th.DANGER, 'busy': th.RUST}[kind]
+        self.msg.configure(text=text, text_color=col)
+
+
+class SettingsDialog(Dialog):
+    def __init__(self, app):
+        super().__init__(app, 'Settings', 460)
+        body = ctk.CTkFrame(self, fg_color='transparent')
+        body.pack(fill='both', expand=True, padx=22, pady=(20, 8))
+        ctk.CTkLabel(body, text='Settings', font=app.f_title, text_color=th.TEXT, anchor='w').pack(fill='x')
+
+        def section(text):
+            ctk.CTkLabel(body, text=text, font=app.f_tiny, text_color=th.MUTED, anchor='w').pack(fill='x', pady=(16, 4))
+        section('SPEED')
+        row = ctk.CTkFrame(body, fg_color='transparent')
+        row.pack(fill='x')
+        ctk.CTkLabel(row, text='Parallel connections', font=app.f_base, text_color=th.TEXT).pack(side='left')
+        self.val = ctk.CTkLabel(row, text=str(app.v_workers.get()), font=app.f_bold, text_color=th.ACCENT, width=30)
+        self.val.pack(side='right')
+        self.slider = ctk.CTkSlider(body, from_=1, to=core.MAX_WORKERS, number_of_steps=core.MAX_WORKERS - 1,
+                                    progress_color=th.ACCENT, button_color=th.ACCENT,
+                                    button_hover_color=th.ACCENT_HOVER, command=self._slide)
+        self.slider.set(app.v_workers.get())
+        self.slider.pack(fill='x', pady=(6, 0))
+        ctk.CTkLabel(body, text='More connections move lots of small files much faster (default 3). Some hosts limit '
+                                'logins - ModDrop drops back on its own if the server says no. Applies to the next '
+                                'transfer.', font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
+                     wraplength=410).pack(fill='x', pady=(2, 0))
+        self.app = app
+
+        section('TRANSFERS')
+        ctk.CTkSwitch(body, text='Skip junk files and folders', variable=app.v_junk, font=app.f_base,
+                      progress_color=th.ACCENT, text_color=th.TEXT, command=app.on_settings_changed).pack(anchor='w')
+        ctk.CTkLabel(body, text='.git, .svn, .vs, __pycache__, Thumbs.db, desktop.ini, .DS_Store - counted in the summary.',
+                     font=app.f_small, wraplength=380, justify='left', text_color=th.MUTED,
+                     anchor='w').pack(fill='x', padx=48)
+        r2 = ctk.CTkFrame(body, fg_color='transparent')
+        r2.pack(fill='x', pady=(14, 0))
+        ctk.CTkLabel(r2, text='When a file already exists', font=app.f_base, text_color=th.TEXT).pack(side='left')
+        self.conflict_menu = ctk.CTkOptionMenu(r2, values=list(CONFLICT_LABELS), variable=app.v_conflict, width=170,
+                                               height=32, fg_color=th.PANEL3, button_color=th.PANEL3,
+                                               button_hover_color=th.BORDER, text_color=th.TEXT, font=app.f_base,
+                                               command=lambda v: app.on_settings_changed())
+        self.conflict_menu.pack(side='right')
+
+        section('APPEARANCE')
+        seg = Segmented(body, app, ['Dark', 'Light'], height=36, width=150, command=lambda v: app.set_appearance(v.lower()))
+        seg.set(app.settings['appearance'].capitalize())
+        seg.pack(anchor='w')
+        for text, var, tip in (('Reopen my last server folder on connect', app.v_reopen,
+                                'Otherwise you always start at the top folder.'),
+                               ('Game mods helper', app.v_check_mod,
+                                'Off by default. Adds mod badges to folders and warns when a 7 Days to Die mod has '
+                                'ModInfo.xml nested too deep.')):
+            ctk.CTkSwitch(body, text=text, variable=var, font=app.f_base, progress_color=th.ACCENT, text_color=th.TEXT,
+                          command=app.on_settings_changed).pack(anchor='w', pady=(14, 0))
+            ctk.CTkLabel(body, text=tip, font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
+                         wraplength=380).pack(fill='x', padx=48)
+        section('SECURITY')
+        be = app.store.vault.backend
+        ctk.CTkLabel(body, text='Saved passwords are encrypted with Windows (DPAPI): only your Windows account can read them.'
+                     if be == 'dpapi' else
+                     'Saved passwords are encrypted with your master password (scrypt + AES).',
+                     font=app.f_small, text_color=th.MUTED, anchor='w', justify='left', wraplength=410).pack(fill='x')
+        if be != 'dpapi':
+            ctk.CTkButton(body, text='Set / change master password…', height=32, corner_radius=9, font=app.f_small,
+                          fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                          image=app.icons.glyph('key', 15), compound='left',
+                          command=app.change_master).pack(anchor='w', pady=(8, 0))
+        ctk.CTkLabel(body, text=f'Profiles file: {app.store.path}', font=app.f_tiny, text_color=th.MUTED, anchor='w',
+                     wraplength=410, justify='left').pack(fill='x', pady=(18, 0))
+        ctk.CTkLabel(body, text=f'{th.APP_TITLE} {core.APP_VERSION}', font=app.f_tiny, text_color=th.MUTED,
+                     anchor='w').pack(fill='x', pady=(2, 0))
+        row = ctk.CTkFrame(self, fg_color='transparent')
+        row.pack(fill='x', padx=22, pady=(10, 20))
+        ctk.CTkButton(row, text='Done', height=36, corner_radius=10, font=app.f_bold, fg_color=th.ACCENT,
+                      hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT, command=self.destroy).pack(side='right')
+
+    def _slide(self, value):
+        n = int(round(float(value)))
+        self.val.configure(text=str(n))
+        if n != self.app.v_workers.get():
+            self.app.v_workers.set(n)
+            self.app.on_settings_changed()
+
+
+class _S:
+    """An App attribute that really lives on the current tab (Session)."""
+    def __init__(self, name: str):
+        self.name = name
+
+    def __get__(self, obj, typ=None):
+        return self if obj is None else getattr(obj.sess, self.name)
+
+    def __set__(self, obj, value):
+        setattr(obj.sess, self.name, value)
+
+
+SESSION_ATTRS = ('remote', 'transfers', 'card', 'remote_empty', 'browser', 'browse_lock', 'remote_path',
+                 'remote_entries', 'conn', 'connected', 'job', 'cancel_event', 'job_queue', '_conflict_dlg',
+                 'v_preset', 'v_profile', 'v_proto', 'v_host', 'v_port', 'v_user', 'v_pass', 'v_save_profile',
+                 'v_profile_name', 'v_save_pw')
+
+
+class Session:
+    """Everything that belongs to ONE server tab: its connection, remote pane, log / transfer panel,
+    connect form, job state and edit-in-place sessions. The local pane is shared by all tabs."""
+
+    def __init__(self, app, number: int):
+        self.app = app
+        self.number = number
+        self.title = 'New tab'
+        self.browser = None
+        self.browse_lock = threading.Lock()
+        self.remote_path = '/'
+        self.remote_entries = {}
+        self.conn = None
+        self.connected = False
+        self.connecting = False
+        self.job = None
+        self.cancel_event = threading.Event()
+        self.job_queue = []
+        self._conflict_dlg = None
+        self.status = ('off', 'Not connected')
+        self.job_id = None
+        self.card_visible = False
+        self.site_name = ''
+        self.edit = None
+        self.v_preset = tk.StringVar(value='Custom')
+        self.v_profile = tk.StringVar(value='')
+        self.v_proto = tk.StringVar(value='SFTP')
+        self.v_host = tk.StringVar()
+        self.v_port = tk.StringVar(value='22')
+        self.v_user = tk.StringVar()
+        self.v_pass = tk.StringVar()
+        self.v_save_profile = tk.BooleanVar(value=False)
+        self.v_profile_name = tk.StringVar()
+        self.v_save_pw = tk.BooleanVar(value=False)
+
+        self.remote = Pane(app, 'Server', 'not connected',
+                           [('up', 'Up one folder  (Backspace)', app.remote_up),
+                            ('refresh', 'Refresh  (F5)', app.remote_refresh),
+                            ('newfolder', 'New folder  (Ctrl+N)', app.remote_newfolder),
+                            ('rename', 'Rename  (F2)', app.rename_selected),
+                            ('eye', 'Preview a file  (Space)', app.preview_selected),
+                            ('pencil', 'Edit in place  (Enter / double-click on a file)', app.edit_selected),
+                            ('trash', 'Delete from server  (Del)', app.delete_selected)],
+                           on_open=app.remote_open, on_go=app.remote_go, on_up=app.remote_up,
+                           on_selection=app.on_remote_selection)
+        wrap = self.remote.tree.master
+        self.remote_empty = ctk.CTkFrame(wrap, fg_color=th.PANEL, corner_radius=12)
+        box = ctk.CTkFrame(self.remote_empty, fg_color='transparent')
+        box.place(relx=0.5, rely=0.46, anchor='center')
+        ctk.CTkLabel(box, text='', image=app.icons.glyph('plug', 44, color='#5d6a62')).pack()
+        ctk.CTkLabel(box, text='Not connected', font=app.f_head, text_color=th.TEXT).pack(pady=(10, 0))
+        ctk.CTkLabel(box, text='Connect to browse a server and move files.', font=app.f_small,
+                     text_color=th.MUTED).pack(pady=(2, 12))
+        ctk.CTkButton(box, text='Connect…', height=36, width=130, corner_radius=10, font=app.f_bold, fg_color=th.ACCENT,
+                      hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT, command=app.show_card).pack()
+        self.remote_empty.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.transfers = TransferPanel(app, self)
+        self.card = ConnectCard(app, self)
+
+        self.tab = ctk.CTkFrame(app.tabbar, fg_color='transparent', corner_radius=10, height=34, border_width=1,
+                                border_color=th.BORDER)
+        self.tab_dot = ctk.CTkLabel(self.tab, text='●', font=app.f_small, text_color=th.MUTED, width=16)
+        self.tab_dot.pack(side='left', padx=(10, 0))
+        self.tab_title = ctk.CTkButton(self.tab, text=self.title, height=28, width=60, corner_radius=8,
+                                       font=app.f_small, fg_color='transparent', hover_color=th.PANEL3,
+                                       text_color=th.TEXT, border_spacing=2, command=lambda: app.select_session(self))
+        self.tab_title.pack(side='left', padx=(0, 0), pady=2)
+        self.tab_close = ctk.CTkButton(self.tab, text='', image=app.icons.glyph('x', 12), width=24, height=24,
+                                       corner_radius=7, fg_color='transparent', hover_color=th.PANEL3,
+                                       command=lambda: app.close_session(self))
+        self.tab_close.pack(side='left', padx=(0, 5))
+        for w in (self.tab, self.tab_dot):
+            w.bind('<Button-1>', lambda e: app.select_session(self), add='+')
+
+    def set_title(self, title: str):
+        self.title = title
+        self.tab_title.configure(text=elide(title, 22).lstrip('…') if len(title) <= 22 else title[:21] + '…')
+
+    def destroy_widgets(self):
+        for w in (self.remote, self.transfers, self.card, self.tab):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+
+
+class App(*_BASES):
+    def __init__(self, profile_path: Optional[Path] = None):
+        super().__init__()
+        th.apply_icon(self)
+        self.dnd_ok = False
+        if _HAVE_DND:
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+                self.dnd_ok = True
+            except Exception:
+                self.dnd_ok = False
+        self.store = mod_sites.SiteStore(profile_path)
+        self.job_store = mt.JobStore(Path(profile_path).parent / mt.QUEUE_FILE_NAME if profile_path else None)
+        self._tl = threading.local()
+        self._ctx = []
+        self._main_ident = threading.get_ident()
+        self.sessions = []
+        self.cur = None
+        self._session_no = 0
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.settings.update(self.store.data.get('settings', {}))
+        self.store.data['settings'] = self.settings
+        ctk.set_appearance_mode(self.settings['appearance'])
+        self.mode = self.settings['appearance']
+        self.title(th.APP_TITLE)
+        self.geometry('1380x900')
+        self.minsize(1120, 720)
+        self.configure(fg_color=th.BG)
+        try:
+            self.dpi_scale = float(self._get_window_scaling())
+        except Exception:
+            self.dpi_scale = 1.0
+        fam = th.pick_font(self)
+        mono = th.pick_mono(self)
+        self.f_base = ctk.CTkFont(family=fam, size=13)
+        self.f_bold = ctk.CTkFont(family=fam, size=13, weight='bold')
+        self.f_small = ctk.CTkFont(family=fam, size=12)
+        self.f_tiny = ctk.CTkFont(family=fam, size=10, weight='bold')
+        self.f_head = ctk.CTkFont(family=fam, size=15, weight='bold')
+        self.f_title = ctk.CTkFont(family=fam, size=19, weight='bold')
+        self.f_logo = ctk.CTkFont(family=fam, size=22, weight='bold')
+        self.f_mono = ctk.CTkFont(family=mono, size=12)
+        self.tk_font = tkfont.Font(family=fam, size=10)
+        self.tk_font_small = tkfont.Font(family=fam, size=9, weight='bold')
+        self.icons = Icons()
+        self.ui_q = queue.Queue()
+        self.local_path = ''
+        self.local_status = {}
+        self.active_pane = 'local'
+        self._drag = None
+        self._ghost = None
+        self._ext_target = None
+        self._hover = {}
+
+        self.v_sync = tk.BooleanVar(value=False)
+        self.v_delete = tk.BooleanVar(value=False)
+        self.v_check_mod = tk.BooleanVar(value=bool(self.settings['game_mods']))
+        self.v_reopen = tk.BooleanVar(value=self.settings['reopen_last'])
+        self.v_workers = tk.IntVar(value=max(1, min(core.MAX_WORKERS, int(self.settings['workers']))))
+        self.v_junk = tk.BooleanVar(value=bool(self.settings['skip_junk']))
+        self.v_conflict = tk.StringVar(value=CONFLICT_NAMES.get(self.settings['conflict'], 'Always ask'))
+        self.panes = []
+        self.toasts = Toasts(self)
+        self._build()
+        self.new_session(show_card=False)
+        apply_tree_style(self, self.mode)
+        self._bind_keys()
+        self._setup_drag()
+        self._setup_external_drop()
+        self._drag_ready = True
+        self._refresh_profiles()
+        self._poll_id = self.after(40, self._poll)
+        self.after(300, self._set_icon)
+        self.protocol('WM_DELETE_WINDOW', self.on_close)
+        start = Path.home() / 'Downloads'
+        self.local_go(str(start if start.is_dir() else Path.home()))
+        self.apply_preset(first=True)
+        self.show_card()
+        self.after(500, self._startup)
+
+    # -- tabs / threads ----------------------------------------------------------------------
+    @property
+    def sess(self) -> 'Session':
+        """The tab the current code is about: the one a worker thread was started for, else the one a
+        callback is running for, else the tab on screen."""
+        t = getattr(self._tl, 'sess', None)
+        if t is not None:
+            return t
+        if self._ctx and threading.get_ident() == self._main_ident:
+            return self._ctx[-1]
+        return self.cur
+
+    def using(self, sess: 'Session'):
+        """with app.using(tab): ...  - run Tk-thread code as if `tab` were the current one."""
+        app = self
+
+        class _Ctx:
+            def __enter__(self_):
+                app._ctx.append(sess)
+
+            def __exit__(self_, *a):
+                app._ctx.pop()
+        return _Ctx()
+
+    def spawn(self, fn: Callable, daemon: bool = True) -> threading.Thread:
+        """A thread (not started) that remembers which tab it belongs to."""
+        sess = self.sess
+
+        def run():
+            self._tl.sess = sess
+            fn()
+        return threading.Thread(target=run, daemon=daemon)
+
+    def post(self, fn: Callable, sess: Optional['Session'] = None):
+        """Run fn on the Tk thread, in the context of `sess` (default: the tab this thread is working for)."""
+        self.ui_q.put((fn, sess or self.sess))
+
+    def _poll(self):
+        while True:
+            try:
+                fn, sess = self.ui_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if sess is not None and sess not in self.sessions:
+                    continue
+                with self.using(sess or self.cur):
+                    fn()
+            except tk.TclError:
+                if not self.winfo_exists():
+                    return
+                traceback.print_exc()
+            except Exception:
+                traceback.print_exc()
+        self._poll_id = self.after(40, self._poll)
+
+    def destroy(self):
+        try:
+            self.after_cancel(self._poll_id)
+            self.toasts.clear()
+        except Exception:
+            pass
+        super().destroy()
+
+    def _set_icon(self):
+        th.apply_icon(self)
+
+    def choose(self, *a, **k):
+        return choose(self, *a, **k)
+
+    def prompt(self, *a, **k):
+        return prompt(self, *a, **k)
+
+    def toast(self, title, message='', kind='success'):
+        self.toasts.show(title, message, kind)
+
+    # -- layout ------------------------------------------------------------------------------
+    def _build(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+        # header
+        hdr = ctk.CTkFrame(self, fg_color=th.PANEL, corner_radius=0, height=64)
+        hdr.grid(row=0, column=0, sticky='ew')
+        ctk.CTkFrame(hdr, fg_color=th.BORDER, height=1, corner_radius=0).pack(side='bottom', fill='x')
+        inner = ctk.CTkFrame(hdr, fg_color='transparent')
+        inner.pack(fill='both', expand=True, padx=18)
+        ctk.CTkLabel(inner, text='', image=ctk.CTkImage(th.draw_logo(96), size=(38, 38))).pack(side='left', pady=10)
+        ctk.CTkLabel(inner, text='Mod', font=self.f_logo, text_color=th.TEXT).pack(side='left', padx=(10, 0))
+        ctk.CTkLabel(inner, text='Drop', font=self.f_logo, text_color=th.ACCENT).pack(side='left')
+        ctk.CTkLabel(inner, text=th.TAGLINE, font=self.f_small, text_color=th.MUTED).pack(side='left', padx=(14, 0),
+                                                                                         pady=(5, 0))
+        self.gear = ctk.CTkButton(inner, text='', image=self.icons.glyph('gear', 19), width=40, height=38,
+                                  corner_radius=10, fg_color='transparent', hover_color=th.PANEL3,
+                                  command=lambda: SettingsDialog(self).run())
+        self.gear.pack(side='right', padx=(6, 0))
+        Tooltip(self.gear, 'Settings')
+        self.theme_btn = ctk.CTkButton(inner, text='', width=40, height=38, corner_radius=10, fg_color='transparent',
+                                       hover_color=th.PANEL3, command=self.toggle_theme,
+                                       image=self.icons.glyph('sun', 19))
+        self.theme_btn.pack(side='right')
+        Tooltip(self.theme_btn, 'Light / dark')
+        self.connect_btn = ctk.CTkButton(inner, text='Connect', width=118, height=38, corner_radius=11,
+                                         font=self.f_bold, fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER,
+                                         text_color=th.ACCENT_TEXT, command=self.toggle_connect,
+                                         image=self.icons.glyph('plug', 17, on_accent=True), compound='left')
+        self.connect_btn.pack(side='right', padx=(10, 12))
+        self.pill = ctk.CTkFrame(inner, fg_color=th.PANEL2, corner_radius=19, height=38, border_width=1,
+                                 border_color=th.BORDER)
+        self.pill.pack(side='right', padx=4)
+        self.dot = ctk.CTkLabel(self.pill, text='●', font=self.f_base, text_color=th.MUTED, width=18)
+        self.dot.pack(side='left', padx=(14, 0), pady=6)
+        self.status_lbl = ctk.CTkLabel(self.pill, text='Not connected', font=self.f_small, text_color=th.MUTED)
+        self.status_lbl.pack(side='left', padx=(2, 16))
+        self.sites_btn = ctk.CTkButton(inner, text='Sites', width=96, height=38, corner_radius=11, font=self.f_bold,
+                                       fg_color=th.PANEL2, hover_color=th.PANEL3, text_color=th.TEXT, border_width=1,
+                                       border_color=th.BORDER, image=self.icons.glyph('sites', 17), compound='left',
+                                       command=self.open_site_manager)
+        self.sites_btn.pack(side='right', padx=(0, 10))
+        Tooltip(self.sites_btn, 'Site manager: saved servers with folders, notes and encrypted passwords')
+        self.edit_pill = ctk.CTkButton(inner, text='', width=130, height=38, corner_radius=19, font=self.f_small,
+                                       fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                                       image=self.icons.glyph('pencil', 15), compound='left',
+                                       command=self.open_editing)
+        Tooltip(self.edit_pill, 'Files you opened for editing. Saves are uploaded automatically.')
+
+        # tab strip
+        self.tabbar = ctk.CTkFrame(self, fg_color='transparent', height=38)
+        self.tabbar.grid(row=1, column=0, sticky='ew', padx=16, pady=(10, 0))
+        self.plus_btn = ctk.CTkButton(self.tabbar, text='', image=self.icons.glyph('plus', 15), width=34, height=30,
+                                      corner_radius=9, fg_color=th.PANEL2, hover_color=th.PANEL3, border_width=1,
+                                      border_color=th.BORDER, command=self.plus_menu)
+        Tooltip(self.plus_btn, 'New tab  (Ctrl+T)')
+
+        # the two panes
+        main = ctk.CTkFrame(self, fg_color='transparent')
+        main.grid(row=2, column=0, sticky='nsew', padx=16, pady=(8, 8))
+        self.main = main
+        main.columnconfigure(0, weight=1, uniform='p')
+        main.columnconfigure(2, weight=1, uniform='p')
+        main.rowconfigure(0, weight=1)
+        self.local = Pane(self, 'This PC', 'your files',
+                          [('home', 'Home / Downloads', self.local_home),
+                           ('up', 'Up one folder  (Backspace)', self.local_up),
+                           ('refresh', 'Refresh  (F5)', self.local_refresh),
+                           ('newfolder', 'New folder', self.local_newfolder)],
+                          on_open=self.local_open, on_go=self.local_go, on_up=self.local_up,
+                          on_selection=self.on_local_selection)
+        self.local.grid(in_=main, row=0, column=0, sticky='nsew')
+        self.panes = [self.local]
+        self._wire_pane('local', self.local)
+
+        # mod badges in the local footer (game mods helper)
+        self.badges = ctk.CTkFrame(self.local.footer, fg_color='transparent', height=26)
+        self.badges.pack(side='right')
+
+        # middle column: the two big buttons
+        mid = ctk.CTkFrame(main, fg_color='transparent', width=104)
+        mid.grid(row=0, column=1, sticky='ns', padx=10)
+        mid.grid_propagate(False)
+        mid.rowconfigure((0, 3), weight=1)
+        self.up_btn = ctk.CTkButton(mid, text='Upload', image=self.icons.glyph('arrow_right', 26, on_accent=True),
+                                    compound='top', width=92, height=92, corner_radius=22, font=self.f_bold,
+                                    fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT,
+                                    command=self.upload_selected)
+        self.up_btn.grid(row=1, column=0, pady=(0, 12))
+        self.down_btn = ctk.CTkButton(mid, text='Download', image=self.icons.glyph('arrow_left', 26), compound='top',
+                                      width=92, height=92, corner_radius=22, font=self.f_bold, fg_color=th.PANEL,
+                                      hover_color=th.PANEL3, text_color=th.TEXT, border_width=1,
+                                      border_color=th.BORDER, command=self.download_selected)
+        self.down_btn.grid(row=2, column=0)
+        Tooltip(self.up_btn, 'Upload selected PC items to the current server folder  (Ctrl+U)')
+        Tooltip(self.down_btn, 'Download selected server items to the current PC folder  (Ctrl+D)')
+
+    def _wire_pane(self, name, pane):
+        pane.tree.bind('<FocusIn>', lambda e, n=name: setattr(self, 'active_pane', n), add='+')
+        pane.tree.bind('<Button-1>', lambda e, n=name: setattr(self, 'active_pane', n), add='+')
+        pane.tree.bind('<Motion>', lambda e, n=name, p=pane: self._hover_row(n, p, e), add='+')
+        pane.tree.bind('<Leave>', lambda e, n=name, p=pane: self._hover_row(n, p, None), add='+')
+
+    def new_session(self, show_card: bool = True) -> 'Session':
+        self._session_no += 1
+        sess = Session(self, self._session_no)
+        self.sessions.append(sess)
+        self.panes.append(sess.remote)
+        self._wire_pane('remote', sess.remote)
+        sess.remote.tree.bind('<space>', lambda e: (self.preview_selected(), 'break')[1], add='+')
+        if getattr(self, '_drag_ready', False):
+            self._drag_bind(sess.remote)
+            self._ext_bind_session(sess)
+        self.select_session(sess)
+        self._layout_tabs()
+        apply_tree_style(self, self.mode)
+        with self.using(sess):
+            self.apply_preset(first=True)
+        if show_card:
+            self.show_card()
+        return sess
+
+    def _layout_tabs(self):
+        for w in self.tabbar.winfo_children():
+            w.pack_forget()
+        for sess in self.sessions:
+            sess.tab.pack(side='left', padx=(0, 6))
+        self.plus_btn.pack(side='left', padx=(2, 0))
+        self._paint_tabs()
+
+    def _paint_tabs(self):
+        for sess in self.sessions:
+            cur = sess is self.cur
+            sess.tab.configure(fg_color=th.PANEL3 if cur else 'transparent',
+                               border_color=th.ACCENT if cur else th.BORDER)
+            sess.tab_dot.configure(text_color={'ok': th.ACCENT, 'busy': th.RUST, 'off': th.MUTED,
+                                               'err': th.DANGER}.get(sess.status[0], th.MUTED))
+            sess.tab_close.configure(state='normal')
+        self._update_edit_indicator()
+
+    def select_session(self, sess: 'Session'):
+        if sess is self.cur and sess.remote.winfo_manager():
+            return
+        old = self.cur
+        if old is not None and old is not sess:
+            old.remote.grid_remove()
+            old.transfers.grid_remove()
+            old.card_visible = bool(old.card.winfo_ismapped())
+            old.card.place_forget()
+        self.cur = sess
+        sess.remote.grid(in_=self.main, row=0, column=2, sticky='nsew')
+        sess.transfers.grid(row=3, column=0, sticky='ew', padx=16, pady=(0, 14))
+        if sess.card_visible and old is not sess:
+            sess.card.place(relx=0.5, rely=0.5, anchor='center')
+            sess.card.lift()
+        self._paint_tabs()
+        self._refresh_header()
+
+    def _refresh_header(self):
+        """Header connect button + status pill always describe the tab on screen."""
+        sess = self.cur
+        if sess is None:
+            return
+        kind, text = sess.status
+        self.dot.configure(text_color={'ok': th.ACCENT, 'busy': th.RUST, 'off': th.MUTED,
+                                       'err': th.DANGER}.get(kind, th.MUTED))
+        self.status_lbl.configure(text=text, text_color=th.TEXT if kind != 'off' else th.MUTED)
+        if sess.connected:
+            self.connect_btn.configure(text='Disconnect', fg_color=th.PANEL3, hover_color=th.BORDER,
+                                       text_color=th.TEXT, image=self.icons.glyph('x', 16))
+        else:
+            self.connect_btn.configure(text='Connect', fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER,
+                                       text_color=th.ACCENT_TEXT, image=self.icons.glyph('plug', 17, on_accent=True))
+
+    def close_session(self, sess: 'Session'):
+        if sess.job and sess.job.is_alive() or sess.job_queue:
+            if not self.choose('Close this tab?', 'A transfer is still running in this tab. Closing the tab stops it.',
+                               [('Keep', False, 'plain'), ('Close tab', True, 'danger')], icon='warn'):
+                return
+            sess.cancel_event.set()
+        n = sess.edit.count if sess.edit else 0
+        if n:
+            if not self.choose('Close this tab?',
+                               f"{n} file{'s are' if n != 1 else ' is'} still being edited from this server. Closing "
+                               f'the tab stops watching them, so later saves are NOT uploaded.',
+                               [('Keep', False, 'plain'), ('Close tab', True, 'danger')], icon='warn'):
+                return
+        if sess.edit:
+            sess.edit.stop_all()
+        if len(self.sessions) == 1:
+            with self.using(sess):
+                if sess.connected:
+                    self.disconnect()
+                self.show_card()
+            return
+        idx = self.sessions.index(sess)
+        self.sessions.remove(sess)
+        self.panes.remove(sess.remote)
+        b, sess.browser = sess.browser, None
+        if b:
+            threading.Thread(target=b.close, daemon=True).start()
+        was = sess is self.cur
+        sess.destroy_widgets()
+        if was:
+            self.cur = None
+            self.select_session(self.sessions[min(idx, len(self.sessions) - 1)])
+        self._layout_tabs()
+
+    def plus_menu(self):
+        m = tk.Menu(self, tearoff=0, bg='#1a1f1c', fg='#e7ece8', activebackground='#a3e635',
+                    activeforeground='#0b0f0a', bd=0, font=self.tk_font)
+        m.add_command(label='  Quick connect (new tab)', command=lambda: self.new_session(show_card=True))
+        m.add_command(label='  Site manager…', command=lambda: self.open_site_manager(new_tab=True))
+        x = self.plus_btn.winfo_rootx()
+        y = self.plus_btn.winfo_rooty() + self.plus_btn.winfo_height() + 2
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    # -- settings ----------------------------------------------------------------------------
+    def set_appearance(self, mode: str):
+        self.mode = mode
+        self.settings['appearance'] = mode
+        ctk.set_appearance_mode(mode)
+        apply_tree_style(self, mode)
+        self.theme_btn.configure(image=self.icons.glyph('sun' if mode == 'dark' else 'moon', 19))
+        self._save_settings()
+        self.local_refresh()
+        for t in self.sessions:
+            if t.connected:
+                with self.using(t):
+                    self._show_remote(t.remote_path, list(t.remote_entries.values()))
+        self._paint_tabs()
+
+    def toggle_theme(self):
+        self.set_appearance('light' if self.mode == 'dark' else 'dark')
+
+    def on_settings_changed(self):
+        self.settings['game_mods'] = bool(self.v_check_mod.get())
+        self.settings['reopen_last'] = bool(self.v_reopen.get())
+        self.settings['workers'] = int(self.v_workers.get())
+        self.settings['skip_junk'] = bool(self.v_junk.get())
+        self.settings['conflict'] = CONFLICT_LABELS.get(self.v_conflict.get(), 'ask')
+        self._save_settings()
+        self.local_refresh()
+
+    def _save_settings(self):
+        try:
+            self.store.save()
+        except OSError:
+            pass
+
+    def _bind_keys(self):
+        def guard(fn):
+            def h(e):
+                w = self.focus_get()
+                if w is not None and w.winfo_class() in ('Entry', 'Text', 'TEntry'):
+                    return None
+                fn()
+                return 'break'
+            return h
+        self.bind('<F5>', lambda e: self._refresh_active())
+        self.bind('<BackSpace>', guard(lambda: self._up_active()))
+        self.bind('<Delete>', guard(self._delete_key))
+        self.bind('<F2>', guard(self.rename_selected))
+        self.bind('<Control-u>', lambda e: self.upload_selected())
+        self.bind('<Control-d>', lambda e: self.download_selected())
+        self.bind('<Control-n>', lambda e: self.remote_newfolder())
+        self.bind('<Control-t>', lambda e: self.new_session(show_card=True))
+        self.bind('<Control-w>', lambda e: self.close_session(self.cur))
+        self.bind('<Control-Tab>', lambda e: self.select_session(
+            self.sessions[(self.sessions.index(self.cur) + 1) % len(self.sessions)]))
+        self.bind('<Control-l>', lambda e: (self._active().path_entry.focus_set(),
+                                            self._active().path_entry.select_range(0, 'end')))
+        self.bind('<Escape>', lambda e: self.hide_card() if self.card.winfo_ismapped() else None)
+
+    def _active(self) -> Pane:
+        return self.remote if self.active_pane == 'remote' else self.local
+
+    def _refresh_active(self):
+        (self.remote_refresh if self.active_pane == 'remote' else self.local_refresh)()
+
+    def _up_active(self):
+        (self.remote_up if self.active_pane == 'remote' else self.local_up)()
+
+    def _delete_key(self):
+        if self.active_pane == 'remote':
+            self.delete_selected()
+        else:
+            self.toast('Local files are never deleted', 'Delete only works in the Server pane.', 'info')
+
+    def _hover_row(self, name, pane, event):
+        prev = self._hover.get(name)
+        row = pane.tree.identify_row(event.y) if event is not None else ''
+        if row == prev:
+            return
+        c = th.TREE[self.mode]
+        if prev and pane.tree.exists(prev):
+            tags = [t for t in pane.tree.item(prev, 'tags') if t != 'hover']
+            pane.tree.item(prev, tags=tags)
+        if row:
+            pane.tree.tag_configure('hover', background='#1d2420' if self.mode == 'dark' else '#eaf0ea')
+            pane.tree.item(row, tags=list(pane.tree.item(row, 'tags')) + ['hover'])
+        self._hover[name] = row or None
+
+    # -- connect card ------------------------------------------------------------------------
+    def show_card(self):
+        self.sess.card_visible = True
+        self.card.place(relx=0.5, rely=0.5, anchor='center')
+        self.card.lift()
+        self.card.set_message('')
+        self.after(100, lambda: self.card.host.focus_set())
+
+    def hide_card(self):
+        self.sess.card_visible = False
+        self.card.place_forget()
+
+    def apply_preset(self, first=False):
+        p = core.PRESETS.get(self.v_preset.get(), core.PRESETS['Custom'])
+        self.v_proto.set(p['protocol'])
+        self.v_port.set(str(p['port']))
+        self.card.hint.configure(text=HINTS.get(self.v_preset.get(), ''))
+        self.on_settings_changed()
+
+    def on_protocol_change(self):
+        try:
+            cur = int(self.v_port.get())
+        except ValueError:
+            cur = None
+        if cur in core.DEFAULT_PORTS.values() or cur is None:
+            self.v_port.set(str(core.DEFAULT_PORTS[self.v_proto.get()]))
+
+    def normalize_host(self):
+        text = self.v_host.get()
+        if not text.strip():
+            return
+        host, port, proto = core.parse_host_input(text)
+        if host != text:
+            self.v_host.set(host)
+        if proto:
+            self.v_proto.set(proto)
+        if port:
+            self.v_port.set(str(port))
+        elif proto:
+            self.on_protocol_change()
+        if port or proto or host != text.strip():
+            bits = [host] + ([proto] if proto else []) + ([f'port {port}'] if port else [])
+            self.card.set_message('Read from your pasted address: ' + ' · '.join(bits), 'ok')
+
+    # -- passwords ---------------------------------------------------------------------------
+    def ask_master(self, mode: str) -> Optional[str]:
+        """The master-password prompt (a method so tests can replace it)."""
+        return master_dialog(self, mode)
+
+    def ensure_vault(self, create: bool = False) -> bool:
+        """True when passwords can be encrypted / decrypted right now. Windows: always (DPAPI).
+        Elsewhere: asks for the master password (or, with create=True, asks to choose one)."""
+        v = self.store.vault
+        if v.unlocked:
+            return True
+        if v.has_master:
+            for _ in range(3):
+                pw = self.ask_master('unlock')
+                if pw is None:
+                    return False
+                if v.unlock(pw):
+                    return True
+                self.toast('Wrong master password', 'Try again.', 'error')
+            return False
+        if not create:
+            return False
+        pw = self.ask_master('create')
+        if not pw:
+            return False
+        try:
+            v.set_master(pw)
+            self.store.save()
+        except mod_sites.VaultError as e:
+            self.toast('Could not set the master password', str(e), 'error')
+            return False
+        return True
+
+    def change_master(self):
+        v = self.store.vault
+        if not v.uses_master:
+            return
+        if v.has_master and not v.unlocked and not self.ensure_vault():
+            return
+        pw = self.ask_master('create')
+        if not pw:
+            return
+        try:
+            old = {n: self.store.password(n) for n in self.store.names() if self.store.has_password(n)}
+            v.set_master(pw)
+            for n, plain in old.items():
+                self.store.data['profiles'][n]['password_enc'] = v.encrypt(plain or '')
+            self.store.save()
+        except mod_sites.VaultError as e:
+            self.toast('Could not change the master password', str(e), 'error')
+            return
+        self.toast('Master password changed', f'{len(old)} saved password(s) re-encrypted.', 'success')
+
+    def _startup(self):
+        """Once, after the window is up: encrypt old plain-text passwords, then offer unfinished transfers."""
+        try:
+            if self.store.plain_count():
+                v = self.store.vault
+                if v.uses_master and not v.unlocked:
+                    msg = ('Old versions saved passwords as plain text. ModDrop now encrypts them. '
+                           + ('Enter your master password to do that now.' if v.has_master
+                              else 'Choose a master password to encrypt them (you type it once per session).'))
+                    if self.choose('Encrypt your saved passwords', msg,
+                                   [('Later', False, 'plain'), ('Continue', True, 'accent')], icon='warn'):
+                        self.ensure_vault(create=True)
+                n = self.store.migrate_plaintext()
+                if n:
+                    how = 'Windows (DPAPI)' if self.store.vault.backend == 'dpapi' else 'your master password'
+                    self.toast('Saved passwords encrypted',
+                               f"{n} password{'s were' if n != 1 else ' was'} locked with {how}; the plain text is gone.",
+                               'success')
+        except Exception:
+            traceback.print_exc()
+        try:
+            self._offer_resume()
+        except Exception:
+            traceback.print_exc()
+
+    # -- sites -------------------------------------------------------------------------------
+    def collect(self) -> Optional[core.ConnectionSettings]:
+        self.normalize_host()
+        host = self.v_host.get().strip()
+        if not host:
+            self.card.set_message('Enter the host address from your server panel.', 'error')
+            return None
+        try:
+            port = int(self.v_port.get())
+            if not 0 < port < 65536:
+                raise ValueError
+        except ValueError:
+            self.card.set_message('The port must be a number such as 21, 22 or 8821.', 'error')
+            return None
+        return core.ConnectionSettings(self.v_proto.get(), host, port, self.v_user.get().strip(), self.v_pass.get())
+
+    def _refresh_profiles(self):
+        """Kept for the dialogs: the saved-site list now lives in the Site manager."""
+        return
+
+    def open_site_manager(self, new_tab: bool = False):
+        dlg = SiteManagerDialog(self)
+        dlg.new_tab = new_tab
+        return dlg
+
+    def on_profile_selected(self, name):
+        """Load a saved site into the current tab's form, and connect when its password is saved."""
+        prof = self.store.get(name)
+        if not prof:
+            return
+        self._load_site(name, prof)
+        if self.connected:
+            self.disconnect()
+        if self.store.has_password(name) and self._site_password(name) is not None:
+            self.connect()
+            return
+        self.show_card()
+        self.after(150, lambda: self.card.pass_entry.focus_set())
+
+    def _site_password(self, name: str) -> Optional[str]:
+        """The decrypted saved password for a site ('' if none) or None if it could not be read."""
+        if not self.store.has_password(name):
+            return ''
+        try:
+            if not self.ensure_vault():
+                return None
+            return self.store.password(name)
+        except mod_sites.VaultError as e:
+            self.toast('Saved password unreadable', str(e), 'error')
+            return None
+
+    def _load_site(self, name, prof, password=None):
+        self.v_profile.set(name)
+        preset = prof.get('preset') if prof.get('preset') in core.PRESETS else 'Custom'
+        self.v_preset.set(preset)
+        self.card.hint.configure(text=HINTS.get(preset, ''))
+        self.v_proto.set(prof.get('protocol', 'SFTP'))
+        self.v_host.set(prof.get('host', ''))
+        self.v_port.set(str(prof.get('port', core.DEFAULT_PORTS[self.v_proto.get()])))
+        self.v_user.set(prof.get('username', ''))
+        pw = password if password is not None else self._site_password(name) or ''
+        self.v_pass.set(pw)
+        self.v_save_pw.set(self.store.has_password(name))
+        self.v_save_profile.set(True)
+        self.v_profile_name.set(name)
+        self.sess.site_name = name
+        ld = prof.get('local_dir')
+        if ld and os.path.isdir(ld):
+            self.local_go(ld)
+        else:
+            self.local_refresh()
+
+    def connect_site(self, name: str, password: Optional[str] = None, new_tab: bool = False):
+        """Open a saved site (used by the Site manager and the FileZilla importer). A tab that is already
+        connected to something else is kept: the site opens in a new tab."""
+        prof = self.store.get(name)
+        if not prof:
+            return
+        if new_tab or self.sess.connected or self.sess.connecting:
+            self.new_session(show_card=False)
+        self._load_site(name, prof, password=password)
+        if self.v_pass.get() or not self.store.has_password(name):
+            self.connect()
+        else:
+            self.show_card()
+            self.after(150, lambda: self.card.pass_entry.focus_set())
+
+    def _save_profile_now(self, s: core.ConnectionSettings):
+        name = self.v_profile_name.get().strip() or s.host
+        old = self.store.get(name)
+        prof = {'preset': self.v_preset.get(), 'protocol': s.protocol, 'host': s.host, 'port': s.port,
+                'username': s.username, 'last_remote_path': old.get('last_remote_path', ''),
+                'folder': old.get('folder', ''), 'notes': old.get('notes', ''), 'local_dir': old.get('local_dir', ''),
+                'remote_dir': old.get('remote_dir', '')}
+        saved_pw = False
+        try:
+            if self.v_save_pw.get() and s.password and self.ensure_vault(create=True):
+                self.store.put_site(name, prof, password=s.password)
+                saved_pw = True
+            else:
+                self.store.put_site(name, prof, keep_password=self.v_save_pw.get())
+                if not self.v_save_pw.get():
+                    self.store.forget_password(name)
+                saved_pw = self.store.has_password(name)
+        except (OSError, mod_sites.VaultError) as e:
+            self.toast('Could not save site', str(e), 'error')
+            return
+        self.v_profile.set(name)
+        self.sess.site_name = name
+        self.transfers.log(f"Site '{name}' saved" + (' (password encrypted).' if saved_pw else '.'))
+
+    def on_save_pw_toggle(self):
+        if self.v_save_pw.get() and not self.ensure_vault(create=True):
+            self.v_save_pw.set(False)
+
+    # -- connection --------------------------------------------------------------------------
+    def test_conn(self):
+        s = self.collect()
+        if not s:
+            return
+        self.card.set_message(f'Testing {s.protocol} connection to {s.host}:{s.port} …', 'busy')
+
+        def work():
+            ok, msg = core.test_connection(s)
+            self.post(lambda: self.card.set_message(msg, 'ok' if ok else 'error'))
+        self.spawn(work).start()
+
+    def toggle_connect(self):
+        if self.connected:
+            self.disconnect()
+        else:
+            self.show_card()
+
+    def _set_status(self, kind: str, text: str):
+        sess = self.sess
+        sess.status = (kind, text)
+        if sess is self.cur:
+            self._refresh_header()
+        self._paint_tabs()
+
+    def connect(self):
+        s = self.collect()
+        if not s:
+            return
+        sess = self.sess
+        self.conn = s
+        sess.connecting = True
+        self.card.connect_btn.configure(state='disabled', text='Connecting…')
+        self.card.set_message('', 'info')
+        self._set_status('busy', f'Connecting to {s.host}…')
+        sess.set_title(self.v_profile_name.get().strip() or s.host)
+        self.transfers.log(f'Connecting ({s.protocol}) to {s.host}:{s.port} …')
+        site = self.store.get(self.v_profile.get()) if self.v_profile.get() else {}
+        want_last = self.v_reopen.get() and site.get('last_remote_path')
+        default_dir = site.get('remote_dir')
+
+        def work():
+            with self.browse_lock:
+                try:
+                    r = core.make_remote(s)
+                    r.log = lambda m: self.post(lambda m=m: self.transfers.log(m), sess)
+                    r.connect()
+                    start = r.pwd()
+                    for cand in (want_last, default_dir):
+                        if not cand:
+                            continue
+                        try:
+                            if r.is_dir(cand):
+                                start = core.norm_remote(cand)
+                                break
+                        except Exception:
+                            pass
+                    entries = r.listdir(start)
+                    self.browser = r
+                    self.post(lambda: self._connected(start, entries))
+                except Exception as e:
+                    msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                    self.post(lambda: self._connect_failed(msg))
+        self.spawn(work).start()
+
+    def _connect_failed(self, msg):
+        self.sess.connecting = False
+        self.card.connect_btn.configure(state='normal', text='Connect')
+        self.card.set_message(msg, 'error')
+        self._set_status('off', 'Not connected')
+        self.transfers.log('FAILED: ' + msg)
+        self.toast('Could not connect', msg, 'error')
+
+    def _connected(self, start, entries):
+        s = self.conn
+        sess = self.sess
+        sess.connecting = False
+        self.connected = True
+        self.card.connect_btn.configure(state='normal', text='Connect')
+        self.hide_card()
+        self.remote_empty.place_forget()
+        self._set_status('ok', f'Connected · {s.host}')
+        self.transfers.log(f'Connected. Server starts in {start}')
+        if self.v_save_profile.get():
+            self._save_profile_now(s)
+        sess.set_title(self.v_profile_name.get().strip() or s.host)
+        self._make_edit_manager(sess)
+        self.toast('Connected', f'{s.protocol} · {s.host}:{s.port}', 'success')
+        self._show_remote(start, entries)
+
+    def disconnect(self):
+        sess = self.sess
+        r, self.browser = self.browser, None
+        self.connected = False
+        sess.connecting = False
+        if r:
+            threading.Thread(target=r.close, daemon=True).start()
+        self._set_status('off', 'Not connected')
+        self.remote.tree.delete(*self.remote.tree.get_children())
+        self.remote.sub_lbl.configure(text='not connected')
+        self.remote.set_path('', [])
+        self.remote.count_lbl.configure(text='')
+        self.remote_empty.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.remote_empty.lift()
+        self.transfers.log('Disconnected.')
+
+    # -- local pane --------------------------------------------------------------------------
+    def local_rows(self, path: str) -> List[dict]:
+        rows = []
+        self.local_status = {}
+        if path == '':
+            for c in string.ascii_uppercase:
+                d = f'{c}:\\'
+                if os.path.exists(d):
+                    rows.append(dict(iid=d, name=d, icon='drive', is_dir=True, size='', mtime=''))
+            return rows
+        rows.append(dict(iid='..', name='.. (up)', icon='up', is_dir=True, size='', mtime=''))
+        dirs, files = [], []
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    try:
+                        st = e.stat()
+                        if e.is_dir():
+                            dirs.append((e.name, e.path, st))
+                        else:
+                            files.append((e.name, e.path, st))
+                    except OSError:
+                        continue
+        except OSError as ex:
+            self.toast('Cannot open folder', str(ex), 'error')
+        check = self.v_check_mod.get()
+        for name, full, st in sorted(dirs, key=lambda x: x[0].lower()):
+            icon = 'folder'
+            if check:
+                c = core.check_mod_folder(full)
+                self.local_status[full] = c
+                if c['status'] == 'ok':
+                    icon = 'folder_ok'
+                elif c['status'] == 'nested':
+                    icon = 'folder_warn'
+            rows.append(dict(iid=full, name=name, icon=icon, is_dir=True, size='', mtime=core.fmt_time(int(st.st_mtime))))
+        for name, full, st in sorted(files, key=lambda x: x[0].lower()):
+            rows.append(dict(iid=full, name=name, icon=th.kind_for(name), is_dir=False, size=core.human_size(st.st_size),
+                             mtime=core.fmt_time(int(st.st_mtime))))
+        return rows
+
+    def local_crumbs(self, path: str) -> List[Tuple[str, str]]:
+        crumbs = [('This PC', '')] if sys.platform == 'win32' else []
+        if path == '':
+            return crumbs or [('/', '/')]
+        p = Path(path)
+        acc = None
+        for part in p.parts:
+            acc = Path(part) if acc is None else acc / part
+            crumbs.append((part.rstrip('\\/') + ('\\' if part.endswith(('\\', '/')) and len(part) == 3 else '') or '/',
+                           str(acc)))
+        return crumbs
+
+    def local_go(self, path: str):
+        path = os.path.expanduser(path.strip().strip('"')) if path else ''
+        if path and not os.path.isdir(path):
+            self.toast('Folder not found', path, 'error')
+            return
+        self.local_path = os.path.abspath(path) if path else ''
+        rows = self.local_rows(self.local_path)
+        self.local.set_path(self.local_path or 'This PC', self.local_crumbs(self.local_path))
+        self.local.populate(rows, 'This folder is empty')
+        n = len([r for r in rows if r['iid'] != '..'])
+        self.local.sub_lbl.configure(text=f'{n} items')
+        self.on_local_selection()
+
+    def local_refresh(self):
+        self.local_go(self.local_path)
+
+    def local_home(self):
+        d = Path.home() / 'Downloads'
+        self.local_go(str(d if d.is_dir() else Path.home()))
+
+    def local_up(self):
+        if self.local_path == '':
+            return
+        parent = os.path.dirname(self.local_path.rstrip('\\/')) if self.local_path.rstrip('\\/') else ''
+        if not parent or parent == self.local_path:
+            self.local_go('' if sys.platform == 'win32' else self.local_path)
+        else:
+            self.local_go(parent)
+
+    def local_open(self, iid: str):
+        if iid == '..':
+            self.local_up()
+        elif os.path.isdir(iid):
+            self.local_go(iid)
+
+    def local_newfolder(self):
+        name = self.prompt('New folder', f'Create a folder inside {self.local_path}:', '', 'Create')
+        if name and name.strip():
+            try:
+                os.makedirs(os.path.join(self.local_path, name.strip()), exist_ok=False)
+                self.local_refresh()
+            except OSError as e:
+                self.toast('Could not create folder', str(e), 'error')
+
+    def local_selected_paths(self) -> List[str]:
+        return [p for p in self.local.selected() if os.path.exists(p)]
+
+    def on_local_selection(self):
+        for w in self.badges.winfo_children():
+            w.destroy()
+        sel = self.local_selected_paths()
+        self.local.count_lbl.configure(text=f'{len(sel)} selected' if sel else '')
+        if not self.v_check_mod.get():
+            return
+        ok_bg, ok_fg = ('#dcfce7', '#16300a'), th.OK
+        warn_bg, warn_fg = ('#ffedd5', '#3a1d08'), th.RUST
+
+        def pill(text, bg, fg):
+            ctk.CTkLabel(self.badges, text=text, font=self.f_small, text_color=fg, fg_color=bg, corner_radius=10,
+                         height=22, padx=10).pack(side='left', padx=3)
+        if sel:
+            dirs = [p for p in sel if os.path.isdir(p)]
+            for p in dirs[:2]:
+                c = self.local_status.get(p) or core.check_mod_folder(p)
+                nm = elide(os.path.basename(p), 18)
+                if c['status'] == 'ok':
+                    pill(f'✔  {nm}', ok_bg, ok_fg)
+                elif c['status'] == 'nested':
+                    pill(f'!  {nm} · too deep', warn_bg, warn_fg)
+                else:
+                    pill(f'!  {nm} · no ModInfo', warn_bg, warn_fg)
+            if len(dirs) > 2:
+                pill(f'+{len(dirs) - 2}', ('#e2e8e3', '#232a25'), th.MUTED)
+        else:
+            ok = sum(1 for c in self.local_status.values() if c['status'] == 'ok')
+            bad = sum(1 for c in self.local_status.values() if c['status'] == 'nested')
+            if ok:
+                pill(f"✔  {ok} mod folder{'s' if ok != 1 else ''} here", ok_bg, ok_fg)
+            if bad:
+                pill(f'!  {bad} nested too deep', warn_bg, warn_fg)
+
+    # -- remote pane -------------------------------------------------------------------------
+    def _need_connection(self) -> bool:
+        if not self.connected:
+            self.toast('Not connected', 'Connect to your server first.', 'info')
+            self.show_card()
+            return False
+        return True
+
+    def _browser_op(self, fn, on_ok=None, what='Server action'):
+        def work():
+            with self.browse_lock:
+                try:
+                    r = self.browser
+                    if r is None:
+                        return
+                    try:
+                        if not r.connected:
+                            r.connect()
+                        result = fn(r)
+                    except (OSError, EOFError, ftplib.error_temp, ftplib.error_reply) as e:
+                        if not core.is_retryable(e, True):
+                            raise
+                        r.close()
+                        self.post(lambda: self.transfers.log('Connection dropped - reconnecting …'))
+                        r.connect()
+                        result = fn(r)
+                    if on_ok:
+                        self.post(lambda: on_ok(result))
+                except Exception as e:
+                    msg = core.friendly_error(e, self.conn.host, self.conn.port, self.conn.protocol)
+                    self.post(lambda: self._op_failed(what, msg))
+        self.spawn(work).start()
+
+    def _op_failed(self, what, msg):
+        self.transfers.log(f'{what} failed: {msg}')
+        self.toast(f'{what} failed', msg, 'error')
+
+    def remote_go(self, path: str):
+        if not self._need_connection():
+            return
+        path = core.norm_remote(path)
+        self._browser_op(lambda r: (path, r.listdir(path)), lambda res: self._show_remote(*res), what=f'Open {path}')
+
+    def remote_refresh(self):
+        if self.connected:
+            self.remote_go(self.remote_path)
+
+    def remote_up(self):
+        if self.connected and self.remote_path != '/':
+            self.remote_go(posixpath.dirname(self.remote_path))
+
+    def remote_open(self, iid: str):
+        if iid == '..':
+            self.remote_up()
+        elif iid in self.remote_entries:
+            if self.remote_entries[iid].is_dir:
+                self.remote_go(core.rjoin(self.remote_path, iid))
+            else:
+                self.edit_selected(iid)
+
+    def _show_remote(self, path, entries):
+        self.remote_path = path
+        self.remote_entries = {e.name: e for e in entries}
+        rows = []
+        if path != '/':
+            rows.append(dict(iid='..', name='.. (up)', icon='up', is_dir=True, size='', mtime=''))
+        for e in sorted(entries, key=lambda x: (not x.is_dir, x.name.lower())):
+            rows.append(dict(iid=e.name, name=e.name, icon='folder' if e.is_dir else th.kind_for(e.name),
+                             is_dir=e.is_dir, size='' if e.is_dir else core.human_size(e.size),
+                             mtime=core.fmt_time(e.mtime)))
+        crumbs = [('/', '/')]
+        acc = ''
+        for part in [p for p in path.split('/') if p]:
+            acc += '/' + part
+            crumbs.append((part, acc))
+        self.remote.set_path(path, crumbs)
+        self.remote.populate(rows, 'This server folder is empty')
+        self.remote.sub_lbl.configure(text=f'{self.conn.host}' if self.conn else '')
+        self.remote.count_lbl.configure(text=f'{len(entries)} items')
+        self.up_btn.configure(text='Upload')
+        name = self.v_profile.get()
+        if name in self.store.data['profiles']:
+            try:
+                self.store.set_last_folder(name, path)
+            except OSError:
+                pass
+
+    def selected_remote(self) -> List[core.RemoteEntry]:
+        return [self.remote_entries[i] for i in self.remote.tree.selection() if i in self.remote_entries]
+
+    def on_remote_selection(self):
+        n = len(self.remote.selected())
+        self.remote.count_lbl.configure(text=f'{n} selected' if n else f'{len(self.remote_entries)} items')
+
+    def remote_newfolder(self):
+        if not self._need_connection():
+            return
+        name = self.prompt('New folder', f'Create a folder inside {self.remote_path}:', '', 'Create')
+        if not name or not name.strip():
+            return
+        target = core.rjoin(self.remote_path, name.strip())
+        self._browser_op(lambda r: (r.mkdir(target), r.listdir(self.remote_path))[1],
+                         lambda ents: (self.transfers.log(f'Created folder {target}'),
+                                       self._show_remote(self.remote_path, ents)), what='Create folder')
+
+    def rename_selected(self):
+        if self.active_pane != 'remote':
+            return
+        sel = self.selected_remote()
+        if len(sel) != 1:
+            self.toast('Rename', 'Select exactly one server item.', 'info')
+            return
+        new = self.prompt('Rename', f'New name for “{sel[0].name}”:', sel[0].name, 'Rename')
+        if not new or new.strip() == sel[0].name:
+            return
+        old_p, new_p = core.rjoin(self.remote_path, sel[0].name), core.rjoin(self.remote_path, new.strip())
+        self._browser_op(lambda r: (r.rename(old_p, new_p), r.listdir(self.remote_path))[1],
+                         lambda ents: (self.transfers.log(f'Renamed {old_p} → {new_p}'),
+                                       self._show_remote(self.remote_path, ents)), what='Rename')
+
+    def delete_selected(self):
+        sel = self.selected_remote()
+        if not sel or not self._need_connection():
+            return
+        names = [('[folder] ' if e.is_dir else '') + e.name for e in sel]
+        ans = self.choose('Delete from the server?',
+                          f'These will be permanently removed from {self.remote_path}. Folders are deleted with '
+                          f'everything inside. This cannot be undone. (Files on your PC are never touched.)',
+                          [('Cancel', False, 'plain'),
+                           (f"Delete {len(sel)} item{'s' if len(sel) != 1 else ''}", True, 'danger')],
+                          details=names[:30], icon='danger')
+        if not ans:
+            return
+        paths = [core.rjoin(self.remote_path, e.name) for e in sel]
+        self.cancel_event.clear()
+
+        def fn(r):
+            n = 0
+            for p in paths:
+                n += core.delete_tree(r, p, self.cancel_event, lambda m: self.post(lambda m=m: self.transfers.log(m)))
+            return (r.listdir(self.remote_path), n)
+        self._browser_op(fn, lambda res: (self.toast('Deleted', f'{res[1]} item(s) removed from the server', 'success'),
+                                          self.transfers.log(f'Deleted {res[1]} item(s).'),
+                                          self._show_remote(self.remote_path, res[0])), what='Delete')
+
+    # -- jobs --------------------------------------------------------------------------------
+    def on_sync_toggle(self):
+        if not self.v_sync.get():
+            self.v_delete.set(False)
+
+    def on_delete_toggle(self):
+        if self.v_delete.get():
+            if not self.v_sync.get():
+                self.v_sync.set(True)
+            self.toast('Delete extras is on', 'After a sync you will see exactly what would be removed and must confirm.',
+                       'warn')
+
+    def _busy(self) -> bool:
+        return bool(self.transfers.active)
+
+    def _begin_job(self, title) -> bool:
+        if self._busy():
+            self.toast('Busy', 'A transfer is already running.', 'info')
+            return False
+        self.cancel_event.clear()
+        self.transfers.begin(title)
+        return True
+
+    def _queue_job(self, what: str, fn: Callable) -> bool:
+        """Upload / Download stay clickable during a transfer: the new job waits its turn."""
+        if not self._busy():
+            return False
+        self.job_queue.append(fn)
+        n = len(self.job_queue)
+        self.toast('Queued', f'{what} will start when the current transfer finishes ({n} waiting).', 'info')
+        self.transfers.log(f'Queued: {what} ({n} waiting)')
+        return True
+
+    def _run_next_job(self):
+        if self._busy() or not self.job_queue:
+            return
+        fn = self.job_queue.pop(0)
+        try:
+            fn()
+        except Exception:
+            traceback.print_exc()
+
+    def cancel_job(self):
+        self.cancel_event.set()
+        self.job_queue.clear()
+        d = getattr(self, '_conflict_dlg', None)
+        if d is not None:
+            try:
+                d.result = ('cancel', False)
+                d.destroy()
+            except Exception:
+                pass
+        self.transfers.log('Cancel requested - disconnecting and stopping …')
+        self.transfers.stats.configure(text='Cancelling …', text_color=th.TEXT)
+        self.transfers.cancel_btn.configure(state='disabled', border_color=th.BORDER, text_color=th.MUTED)
+
+    def _end_job(self, summary: str, ok: bool, toast_title: str, toast_msg: str = ''):
+        self.transfers.end(summary, ok)
+        self.transfers.log(summary)
+        self.toast(toast_title, toast_msg or summary, 'success' if ok else 'error')
+        self.remote_refresh()
+        if self.job_queue:
+            sess = self.sess
+            self.after(400, lambda: self._in(sess, self._run_next_job))
+
+    def _in(self, sess, fn):
+        if sess in self.sessions:
+            with self.using(sess):
+                fn()
+
+    # -- resumable job journal -------------------------------------------------------------
+    def _job_start(self, kind: str, items: list, dest: str):
+        sess = self.sess
+        sess.job_id = None
+        s = self.conn
+        if not s:
+            return
+        site = {'name': self.v_profile.get(), 'protocol': s.protocol, 'host': s.host, 'port': s.port,
+                'username': s.username}
+        try:
+            sess.job_id = self.job_store.add(kind, site, items, dest)
+        except Exception:
+            traceback.print_exc()
+
+    def _job_finish(self, res=None):
+        """Finished and cancelled jobs leave the file; one that stopped early (connection never came
+        back) stays so it can be resumed."""
+        sess = self.sess
+        jid = sess.job_id
+        if not jid:
+            return
+        keep = res is None or bool(res.failed) and bool(getattr(res, 'stopped_early', '')) and not res.cancelled
+        if keep:
+            self.job_store.mark(jid, 'interrupted')
+        else:
+            self.job_store.remove(jid)
+            sess.job_id = None
+
+    def _offer_resume(self):
+        pend = self.job_store.pending()
+        if not pend:
+            return
+        n = len(pend)
+        first = self.job_store.describe(pend[0])
+        text = (f"{n} unfinished transfer{'s' if n != 1 else ''} from last time ({first}{' …' if n > 1 else ''}). "
+                f'Continue where they stopped?')
+        t = self.cur.transfers
+        t.show_resume(text, self.resume_jobs, self.dismiss_jobs)
+        if not t.expanded:
+            t.toggle()
+        t.show_transfers()
+        self.toast('Unfinished transfers',
+                   f"{n} transfer{'s were' if n != 1 else ' was'} interrupted. Press Resume in the Transfers panel.",
+                   'info')
+
+    def dismiss_jobs(self):
+        for t in self.sessions:
+            t.transfers.hide_resume()
+        for j in self.job_store.pending():
+            self.job_store.remove(j['id'])
+
+    def resume_jobs(self):
+        jobs = self.job_store.pending()
+        for t in self.sessions:
+            t.transfers.hide_resume()
+        if not jobs:
+            return
+        sess = self.sess
+        for j in jobs:
+            sess.job_queue.append(lambda j=j: self._run_saved_job(j))
+        self._run_next_job()
+
+    def _conn_for_job(self, job) -> Optional[core.ConnectionSettings]:
+        site = job.get('site', {})
+        key = (site.get('host'), int(site.get('port') or 0), site.get('username'))
+        for t in self.sessions:
+            c = t.conn
+            if c and (c.host, int(c.port), c.username) == key:
+                return c
+        names = [site.get('name')] + self.store.names()
+        for name in names:
+            prof = self.store.get(name) if name else None
+            if not prof:
+                continue
+            if not (prof.get('host'), int(prof.get('port') or 0), prof.get('username')) == key:
+                continue
+            pw = self._site_password(name)
+            if pw is None:
+                continue
+            if not pw and self.store.has_password(name):
+                continue
+            if not pw:
+                continue
+            return core.ConnectionSettings(prof.get('protocol', 'SFTP'), key[0], key[1], key[2], pw)
+        return None
+
+    def _run_saved_job(self, job):
+        conn = self._conn_for_job(job)
+        desc = self.job_store.describe(job)
+        if conn is None:
+            self.transfers.log(f'Cannot resume the {desc}: no saved password for {site_label(job)}. Connect to it '
+                               f'once (it stays in the list), then press Resume again.')
+            self.toast('Cannot resume yet', f'Connect to {site_label(job)} first, then resume.', 'info')
+            self.transfers.show_resume(f'{desc}: connect to that server first.', self.resume_jobs, self.dismiss_jobs)
+            self.job_queue.clear()
+            return
+        title = f'Resuming {desc}'
+        if not self._begin_job(title):
+            return
+        sess = self.sess
+        sess.job_id = job['id']
+        rep = UiReporter(self)
+        cancel = self.cancel_event
+        w, junk = int(self.v_workers.get()), bool(self.v_junk.get())
+        kind = 'Upload' if job['kind'] == 'upload' else 'Download'
+        dest = job['dest']
+
+        def work():
+            try:
+                res = mt.run_job(job, lambda: core.make_remote(conn), rep, cancel, workers=w, skip_junk=junk,
+                                 host_desc=(conn.host, conn.port, conn.protocol), retries=6)
+                self.post(lambda: (self._finish_batch(kind, res, None, dest), self.local_refresh()))
+            except Exception as e:
+                msg = core.friendly_error(e, conn.host, conn.port, conn.protocol)
+                self.post(lambda: (self._job_finish(None),
+                                   self._end_job(f'{kind} failed: ' + msg, False, f'{kind} failed', msg)))
+        self.transfers.log(title)
+        self.job = self.spawn(work)
+        self.job.start()
+
+    # -- conflicts ---------------------------------------------------------------------------
+    def ask_conflict(self, c):
+        """(action, apply_to_all) for a file that already exists. Tests replace this."""
+        return conflict_dialog(self, c)
+
+    def _conflict_callback(self, cancel):
+        sess = self.sess
+
+        def cb(c):
+            answer = queue.Queue()
+            self.post(lambda: answer.put(self.ask_conflict(c)), sess)
+            while True:
+                try:
+                    return answer.get(timeout=0.2)
+                except queue.Empty:
+                    if cancel.is_set():
+                        return ('cancel', False)
+        return cb
+
+    def _engine_opts(self, cancel) -> dict:
+        return dict(workers=int(self.v_workers.get()), skip_junk=bool(self.v_junk.get()), retries=6,
+                    conflict_mode=CONFLICT_LABELS.get(self.v_conflict.get(), 'ask'),
+                    on_conflict=self._conflict_callback(cancel))
+
+    # -- upload ------------------------------------------------------------------------------
+    def upload_selected(self):
+        paths = self.local_selected_paths()
+        if not paths:
+            self.toast('Nothing selected', 'Select files or folders in the left pane first.', 'info')
+            return
+        self.start_upload(paths, self.remote_path)
+
+    def _confirm_mod_folders(self, paths: List[str]) -> Optional[List[str]]:
+        if not self.v_check_mod.get():
+            return paths
+        out = []
+        missing = []
+        for p in paths:
+            c = core.check_mod_folder(p)
+            name = os.path.basename(p)
+            if c['status'] == 'ok':
+                out.append(p)
+            elif c['status'] == 'nested':
+                inner = ', '.join(os.path.basename(i) for i in c['inner'])
+                ans = self.choose('ModInfo.xml is one level too deep',
+                                  f'“{name}” has no ModInfo.xml directly inside it - it is one folder deeper, in: '
+                                  f'{inner}.\n\n7 Days to Die only loads a mod when its folder directly contains '
+                                  f'ModInfo.xml, so uploading this as-is will usually not work.',
+                                  [('Cancel', None, 'plain'), ('Upload as is', 'as_is', 'plain'),
+                                   ('Upload inner folder(s)', 'inner', 'accent')], icon='warn', width=520)
+                if ans is None:
+                    return None
+                out.extend(c['inner'] if ans == 'inner' else [p])
+            elif c['status'] == 'missing':
+                missing.append(p)
+                out.append(p)
+            else:
+                if c.get('archive'):
+                    ans = self.choose('Archive file',
+                                      f'“{name}” is a compressed archive. The server cannot load mods from '
+                                      f'.zip/.rar/.7z files - extract it on your PC first.',
+                                      [('Cancel', None, 'plain'), ('Upload anyway', True, 'accent')], icon='warn')
+                    if not ans:
+                        return None
+                out.append(p)
+        if missing:
+            names = [os.path.basename(m) for m in missing]
+            ans = self.choose('No ModInfo.xml found',
+                              f'No ModInfo.xml was found in “{names[0]}” (or one folder below it). A 7 Days to Die '
+                              f'mod folder needs one.' if len(names) == 1 else
+                              f'{len(names)} of the folders you picked have no ModInfo.xml (or one folder below). '
+                              f'Fine if these are not mods (config, saves, maps ...).',
+                              [('Cancel', None, 'plain'), ('Upload anyway', True, 'accent')], icon='warn',
+                              details=names[:40] if len(names) > 1 else None)
+            if not ans:
+                return None
+        return out
+
+    def start_upload(self, paths: List[str], dest: str):
+        if not self._need_connection():
+            return
+        if self._queue_job(f'Upload of {len(paths)} item(s) to {dest}', lambda: self.start_upload(paths, dest)):
+            return
+        paths = self._confirm_mod_folders(list(paths))
+        if not paths:
+            return
+        s = self.conn
+        sync, delete_extra = self.v_sync.get(), self.v_delete.get()
+        if not self._begin_job(f'Uploading to {dest}'):
+            return
+        rep = UiReporter(self)
+        cancel = self.cancel_event
+        opts = self._engine_opts(cancel)
+        sess = self.sess
+        self._job_start('upload', list(paths), dest)
+
+        def confirm_delete(items):
+            answer = queue.Queue()
+
+            def ask():
+                files = [p for p, d in items if not d]
+                dirs = [p for p, d in items if d]
+                answer.put(bool(self.choose('Delete files from the server?',
+                                            f'{len(files)} file(s) and {len(dirs)} folder(s) on the server are no '
+                                            f'longer on your PC. Delete them from the server? This cannot be undone.',
+                                            [('Keep them', False, 'plain'), ('Delete from server', True, 'danger')],
+                                            details=[p for p, _ in items][:60], icon='danger', width=560)))
+            self.post(ask, sess)
+            while True:
+                try:
+                    return answer.get(timeout=0.2)
+                except queue.Empty:
+                    if cancel.is_set():
+                        return False
+
+        def work():
+            try:
+                up = core.Uploader(lambda: core.make_remote(s), rep, cancel, sync=sync, delete_extra=delete_extra,
+                                   confirm_delete=confirm_delete, host_desc=(s.host, s.port, s.protocol), **opts)
+                res = up.run(paths, dest)
+                self.post(lambda: self._finish_batch('Upload', res, up, dest))
+            except Exception as e:
+                msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                self.post(lambda: (self._job_finish(None),
+                                   self._end_job('Upload failed: ' + msg, False, 'Upload failed', msg)))
+        self.transfers.log(f"Upload to {dest} ({'sync' if sync else 'normal'} mode): {len(paths)} item(s)")
+        self.job = self.spawn(work)
+        self.job.start()
+
+    def _finish_batch(self, kind: str, res, runner, dest: str):
+        """End of an upload/download batch: summary, the failures (if any) and a Retry button."""
+        self._job_finish(res)
+        ok = not res.failed and not res.cancelled
+        title = f'{kind} complete' if ok else f'{kind} cancelled' if res.cancelled else f'{kind} finished with errors'
+        detail = res.summary()
+        if res.failed:
+            detail = f'{res.summary()}. First problem: {res.failed[0][0]} - {res.failed[0][1]}'
+        self._end_job(res.summary(), ok, title, detail)
+        if res.failed:
+            self.transfers.log(f'--- {len(res.failed)} file(s) FAILED ---')
+            for name, msg in res.failed:
+                self.transfers.log(f'FAILED {name}: {msg}')
+            self.transfers.show_failures(res.failed)
+            if res.stopped_early:
+                self.transfers.log(res.stopped_early)
+            if res.failed_tasks and runner is not None:
+                self.transfers.show_retry(len(res.failed_tasks),
+                                          lambda: self._retry_failed(kind, res, runner, dest))
+
+    def _retry_failed(self, kind: str, res, runner, dest: str):
+        if runner is None:
+            return
+        if not self._need_connection() or not self._begin_job(f'Retrying {len(res.failed_tasks)} failed file(s)'):
+            self.transfers.show_retry(len(res.failed_tasks), lambda: self._retry_failed(kind, res, runner, dest))
+            return
+        s = self.conn
+        runner.cancel = self.cancel_event
+
+        def work():
+            try:
+                res2 = runner.retry_failed(res, dest) if kind == 'Upload' else runner.retry_failed(res)
+                self.post(lambda: self._finish_batch(kind, res2, runner, dest))
+            except Exception as e:
+                msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                self.post(lambda: self._end_job(f'{kind} retry failed: ' + msg, False, f'{kind} failed', msg))
+        self.transfers.log(f'Retrying {len(res.failed_tasks)} failed file(s) ...')
+        self.job = self.spawn(work)
+        self.job.start()
+
+    # -- download ----------------------------------------------------------------------------
+    def download_selected(self):
+        sel = self.selected_remote()
+        if not sel:
+            self.toast('Nothing selected', 'Select files or folders in the Server pane first.', 'info')
+            return
+        self.start_download(self._remote_items([e.name for e in sel]), self.local_path)
+
+    def _remote_items(self, names: List[str]) -> List[tuple]:
+        """(full remote path, is_dir from the listing, size, mtime) for names in the current server folder.
+        The mtime lets a half-fetched '.part' file be continued after a drop."""
+        out = []
+        for n in names:
+            e = self.remote_entries.get(n)
+            out.append((core.rjoin(self.remote_path, n), e.is_dir if e else None, e.size if e else 0,
+                        e.mtime if e else None))
+        return out
+
+    def start_download(self, items, dest: str):
+        """items: list of (remote_path, is_dir_or_None, size) - or plain remote paths."""
+        if not self._need_connection():
+            return
+        if not dest or not os.path.isdir(dest):
+            self.toast('Pick a PC folder first', 'Open the folder you want in the left pane.', 'info')
+            return
+        items = [(i, None, 0) if isinstance(i, str) else tuple(i) for i in items]
+        items = [i if len(i) < 4 or i[3] is None else (i[0], i[1], i[2], i[3]) for i in items]
+        if self._queue_job(f'Download of {len(items)} item(s) to {dest}', lambda: self.start_download(items, dest)):
+            return
+        if not self._begin_job(f'Downloading to {dest}'):
+            return
+        rep = UiReporter(self)
+        cancel = self.cancel_event
+        s = self.conn
+        opts = self._engine_opts(cancel)
+        self._job_start('download', [list(i) for i in items], dest)
+
+        def work():
+            try:
+                dl = core.Downloader(lambda: core.make_remote(s), rep, cancel, host_desc=(s.host, s.port, s.protocol),
+                                     **opts)
+                res = dl.run(items, dest)
+                self.post(lambda: (self._finish_batch('Download', res, dl, dest), self.local_refresh()))
+            except Exception as e:
+                msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                self.post(lambda: (self._job_finish(None),
+                                   self._end_job('Download failed: ' + msg, False, 'Download failed', msg)))
+        self.transfers.log(f'Download to {dest}: {len(items)} item(s)')
+        self.job = self.spawn(work)
+        self.job.start()
+
+    # -- edit in place -----------------------------------------------------------------------
+    opener = staticmethod(mt.default_opener)
+
+    def _make_edit_manager(self, sess: 'Session'):
+        c = sess.conn
+        key = (c.protocol, c.host, c.port, c.username)
+        if sess.edit is not None:
+            if getattr(sess, 'edit_key', None) == key:
+                return
+            sess.edit.stop_all()
+
+        def notify(ev, es, text):
+            self.post(lambda: self._edit_event(ev, es, text), sess)
+        sess.edit_key = key
+        sess.edit = mt.EditManager(lambda c=c: core.make_remote(c), opener=lambda path: self.opener(path),
+                                   notify=notify, site=f'{c.host}:{c.port}:{c.username}')
+
+    def edit_selected(self, name: Optional[str] = None):
+        if not self._need_connection():
+            return
+        if name:
+            names = [name]
+        else:
+            names = [e.name for e in self.selected_remote() if not e.is_dir]
+        if not names:
+            self.toast('Edit in place', 'Select a file on the server first.', 'info')
+            return
+        for n in names:
+            self.edit_remote_path(core.rjoin(self.remote_path, n))
+
+    def edit_remote_path(self, path: str, sess: Optional['Session'] = None):
+        sess = sess or self.sess
+        if sess.edit is None:
+            self.toast('Not connected', 'Connect first.', 'info')
+            return
+        mgr = sess.edit
+        self.post(lambda: sess.transfers.log(f'Opening {path} for editing …'), sess)
+
+        def work():
+            try:
+                mgr.start(path)
+            except Exception as e:
+                c = sess.conn
+                msg = core.friendly_error(e, c.host, c.port, c.protocol) if c else str(e)
+                self.post(lambda: (sess.transfers.log(f'Could not open {path}: {msg}'),
+                                   self.toast('Could not open the file', msg, 'error')), sess)
+        t = threading.Thread(target=lambda: (setattr(self._tl, 'sess', sess), work()), daemon=True)
+        t.start()
+
+    def _edit_event(self, ev, es, text):
+        name = posixpath.basename(es.remote)
+        sess = self.sess
+        if ev == 'opened':
+            self.toast(f'Editing {name}', 'Opened in your editor. Every save is uploaded back automatically.', 'info')
+            sess.transfers.log(f'Editing {es.remote} (temp copy {es.local})')
+        elif ev == 'uploading':
+            sess.transfers.log(f'Saved {name} - uploading …')
+        elif ev == 'uploaded':
+            self.toast('Saved to the server', f'{name} was uploaded.', 'success')
+            sess.transfers.log(f'Uploaded {es.remote} after you saved it')
+        elif ev == 'error':
+            self.toast(f'Could not upload {name}', text or es.error, 'error')
+            sess.transfers.log(f'Edit upload FAILED for {es.remote}: {text or es.error}')
+        elif ev == 'closed':
+            sess.transfers.log(f'Stopped watching {es.remote}')
+        self._update_edit_indicator()
+
+    def _update_edit_indicator(self):
+        n = sum(t.edit.count for t in self.sessions if t.edit)
+        shown = bool(self.edit_pill.winfo_manager())
+        if n:
+            self.edit_pill.configure(text=f"Editing {n} file{'s' if n != 1 else ''}")
+            if not shown:
+                self.edit_pill.pack(side='right', padx=(0, 10))
+        elif shown:
+            self.edit_pill.pack_forget()
+
+    def open_editing(self):
+        EditingDialog(self).run()
+
+    def preview_selected(self):
+        if not self._need_connection():
+            return
+        sel = [e for e in self.selected_remote() if not e.is_dir]
+        if not sel:
+            self.toast('Preview', 'Select a file on the server first.', 'info')
+            return
+        e = sel[0]
+        return PreviewWindow(self, self.sess, core.rjoin(self.remote_path, e.name), e.size, e.mtime)
+
+    # -- sync --------------------------------------------------------------------------------
+    def open_sync(self):
+        if not self._need_connection():
+            return
+        return SyncDialog(self)
+
+    def run_sync_items(self, todo, local: str, remote: str):
+        if not self._begin_job(f"Syncing {os.path.basename(local.rstrip('/\\')) or local}"):
+            return False
+        s = self.conn
+        rep = UiReporter(self)
+        cancel = self.cancel_event
+        w = int(self.v_workers.get())
+        self.transfers.log(f'Sync: {local} ↔ {remote} ({sum(1 for i in todo if i.checked)} change(s))')
+
+        def work():
+            try:
+                res = sy.apply(todo, local, remote, lambda: core.make_remote(s), rep, cancel, workers=w,
+                               host_desc=(s.host, s.port, s.protocol), retries=6)
+                self.post(lambda: self._finish_sync(res))
+            except Exception as e:
+                msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                self.post(lambda: self._end_job('Sync failed: ' + msg, False, 'Sync failed', msg))
+        self.job = self.spawn(work)
+        self.job.start()
+        return True
+
+    def _finish_sync(self, res):
+        ok = not res.failed and not res.cancelled
+        title = 'Sync complete' if ok else 'Sync cancelled' if res.cancelled else 'Sync finished with errors'
+        detail = res.text() + (f'. First problem: {res.failed[0][0]} - {res.failed[0][1]}' if res.failed else '')
+        self._end_job(res.text(), ok, title, detail)
+        if res.failed:
+            self.transfers.log(f'--- {len(res.failed)} item(s) FAILED ---')
+            for name, msg in res.failed:
+                self.transfers.log(f'FAILED {name}: {msg}')
+            self.transfers.show_failures(res.failed)
+        self.local_refresh()
+
+    # -- server to server --------------------------------------------------------------------
+    def copy_between_tabs(self, items, src: 'Session', dst: 'Session'):
+        """Drag from one server tab onto another: fetch to a temp folder, then send it to the other
+        server's current folder."""
+        import shutil
+        import tempfile
+        if not dst.connected:
+            self.toast('Not connected', 'That tab is not connected to a server.', 'info')
+            return
+        with self.using(src):
+            if not self._begin_job(f'Copying to {dst.title}'):
+                return
+            rep = UiReporter(self, src)
+            cancel = src.cancel_event
+            opts = self._engine_opts(cancel)
+            s, d = src.conn, dst.conn
+            dest_dir = dst.remote_path
+            src.job_id = None
+        tmp = tempfile.mkdtemp(prefix='moddrop_xfer_')
+
+        def work():
+            try:
+                dl = core.Downloader(lambda: core.make_remote(s), rep, cancel, host_desc=(s.host, s.port, s.protocol),
+                                     **opts)
+                r1 = dl.run(items, tmp)
+                if r1.failed or r1.cancelled:
+                    self.post(lambda: self._finish_batch('Download', r1, dl, tmp), src)
+                    return
+                up = core.Uploader(lambda: core.make_remote(d), rep, cancel, host_desc=(d.host, d.port, d.protocol),
+                                   **opts)
+                r2 = up.run([os.path.join(tmp, n) for n in sorted(os.listdir(tmp))], dest_dir)
+
+                def fin():
+                    self._finish_batch('Upload', r2, up, dest_dir)
+                    if dst.connected:
+                        with self.using(dst):
+                            self.remote_refresh()
+                self.post(fin, src)
+            except Exception as e:
+                msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                self.post(lambda: self._end_job('Copy failed: ' + msg, False, 'Copy failed', msg), src)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        src.job = threading.Thread(target=lambda: (setattr(self._tl, 'sess', src), work()), daemon=True)
+        src.job.start()
+
+    # -- drag and drop -----------------------------------------------------------------------
+    def _pane_of(self, widget) -> Optional[Pane]:
+        while widget is not None:
+            if widget is self.local:
+                return self.local
+            if widget is self.remote:
+                return self.remote
+            widget = getattr(widget, 'master', None)
+        return None
+
+    def _tab_of(self, widget):
+        while widget is not None:
+            for sess in self.sessions:
+                if widget is sess.tab:
+                    return sess
+            widget = getattr(widget, 'master', None)
+        return None
+
+    def _setup_drag(self):
+        for pane in self.panes:
+            self._drag_bind(pane)
+        self.bind_all('<Escape>', self._drag_cancel, add='+')
+
+    def _drag_bind(self, pane):
+        t = pane.tree
+        t.bind('<ButtonPress-1>', lambda e, p=pane: self._drag_press(e, p), add='+')
+        t.bind('<B1-Motion>', lambda e, p=pane: self._drag_motion(e, p), add='+')
+        t.bind('<ButtonRelease-1>', lambda e, p=pane: self._drag_release(e, p), add='+')
+
+    def _drag_press(self, e, pane):
+        row = pane.tree.identify_row(e.y)
+        if not row or row == '..':
+            self._drag = None
+            return None
+        self._drag = dict(pane=pane, x=e.x_root, y=e.y_root, started=False, row=row, defer=None)
+        sel = pane.tree.selection()
+        if row in sel and len(sel) > 1 and not e.state & 5:
+            self._drag['defer'] = row
+            return 'break'
+        return None
+
+    def _drop_target_at(self, x_root: int, y_root: int, src: Optional[Pane]) -> Optional[dict]:
+        """The pane / folder under the pointer that a drop would go INTO.
+        Returns dict(pane, row, dest, label, whole) or None when dropping here is not possible.
+        A folder row -> that folder. Anywhere else in the pane -> the folder the pane shows."""
+        try:
+            w = self.winfo_containing(x_root, y_root)
+        except (KeyError, tk.TclError):
+            w = None
+        tab = self._tab_of(w)
+        if tab is not None and tab is not self.cur:
+            if not tab.connected:
+                return None
+            return dict(pane=None, tab=tab, row=None, whole=True, dest=tab.remote_path, label=tab.title)
+        pane = self._pane_of(w)
+        if pane is None or src is not None and pane is src:
+            return None
+        if pane is self.remote and not self.connected:
+            return None
+        row = ''
+        if w is pane.tree:
+            row = pane.tree.identify_row(y_root - pane.tree.winfo_rooty())
+        if row == '..':
+            row = ''
+        meta = pane.row_meta.get(row) if row else None
+        if row and not (meta and meta.get('is_dir')):
+            row = ''
+        if pane is self.remote:
+            if row:
+                return dict(pane=pane, row=row, whole=False, dest=core.rjoin(self.remote_path, row), label=row)
+            here = self.remote_path
+            return dict(pane=pane, row=None, whole=True, dest=here, label=posixpath.basename(here) or '/')
+        if row:
+            return dict(pane=pane, row=row, whole=False, dest=row, label=meta.get('name', row))
+        here = self.local_path
+        if not here:
+            return None
+        return dict(pane=pane, row=None, whole=True, dest=here, label=os.path.basename(here.rstrip('\\/')) or here)
+
+    def _show_drop_target(self, target: Optional[dict]):
+        """Highlight the folder (or pane) a drop would go into; clear everything else."""
+        for p in self.panes:
+            if target is not None and p is target['pane']:
+                p.set_drop_target(target['row'], target['label'], target['whole'])
+            else:
+                p.clear_drop()
+        for t in self.sessions:
+            hot = target is not None and target.get('tab') is t
+            t.tab.configure(border_color=th.RUST if hot else th.ACCENT if t is self.cur else th.BORDER)
+
+    def _drag_motion(self, e, pane):
+        d = self._drag
+        if not d:
+            return
+        if not d['started']:
+            if abs(e.x_root - d['x']) + abs(e.y_root - d['y']) < 10:
+                return
+            items = pane.selected() or [d['row']]
+            d.update(started=True, items=items, target=None)
+            g = tk.Toplevel(self)
+            g.wm_overrideredirect(True)
+            try:
+                g.attributes('-topmost', True)
+                g.attributes('-alpha', 0.9)
+            except tk.TclError:
+                pass
+            lbl = f"{'↑' if pane is self.local else '↓'}  {len(items)} item{'s' if len(items) != 1 else ''}"
+            tk.Label(g, text=lbl, bg='#a3e635', fg='#0b0f0a', padx=14, pady=7, font=self.tk_font).pack()
+            self._ghost = g
+        if self._ghost:
+            self._ghost.geometry(f'+{e.x_root + 14}+{e.y_root + 10}')
+        d['target'] = self._drop_target_at(e.x_root, e.y_root, pane)
+        self._show_drop_target(d['target'])
+
+    def _drag_cancel(self, event=None):
+        """Escape (or anything that aborts the drag): forget it, nothing is transferred."""
+        d, self._drag = self._drag, None
+        if self._ghost:
+            self._ghost.destroy()
+            self._ghost = None
+        self._show_drop_target(None)
+        if d and d.get('started'):
+            self.toast('Drag cancelled', 'Nothing was transferred.', 'info')
+
+    def _drag_release(self, e, pane):
+        d, self._drag = self._drag, None
+        if not d:
+            return
+        if self._ghost:
+            self._ghost.destroy()
+            self._ghost = None
+        self._show_drop_target(None)
+        if not d['started']:
+            if d['defer']:
+                pane.tree.selection_set(d['defer'])
+            return
+        target = d.get('target')
+        if target is None:
+            return
+        tab = target.get('tab')
+        if tab is not None:
+            if pane is self.local:
+                with self.using(tab):
+                    self.start_upload([p for p in d['items'] if os.path.exists(p)], tab.remote_path)
+            else:
+                self.copy_between_tabs(self._remote_items(d['items']), self.sess, tab)
+            return
+        if pane is self.local:
+            self.start_upload([p for p in d['items'] if os.path.exists(p)], target['dest'])
+        else:
+            self.start_download(self._remote_items(d['items']), target['dest'])
+
+    # -- drops from Windows Explorer ---------------------------------------------------------
+    def _setup_external_drop(self):
+        if not self.dnd_ok:
+            return
+        self._ext_target = None
+        self._ext_bind(self.local, self.local.tree)
+        for sess in self.sessions:
+            self._ext_bind_session(sess)
+
+    def _ext_bind_session(self, sess):
+        self._ext_bind(sess.remote, sess.remote.tree, sess.remote_empty)
+
+    def _ext_bind(self, *widgets):
+        if not self.dnd_ok:
+            return
+        try:
+            for w in widgets:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind('<<DropEnter>>', self._ext_move)
+                w.dnd_bind('<<DropPosition>>', self._ext_move)
+                w.dnd_bind('<<DropLeave>>', self._ext_leave)
+                w.dnd_bind('<<Drop>>', self.on_external_drop)
+        except Exception:
+            self.dnd_ok = False
+
+    def _ext_move(self, event):
+        self._ext_target = self._drop_target_at(event.x_root, event.y_root, None)
+        self._show_drop_target(self._ext_target)
+        return 'copy' if self._ext_target is not None else 'refuse_drop'
+
+    def _ext_leave(self, event):
+        self._ext_target = None
+        self._show_drop_target(None)
+        return getattr(event, 'action', 'copy')
+
+    def on_external_drop(self, event):
+        try:
+            paths = [p for p in self.tk.splitlist(event.data) if os.path.exists(p)]
+        except Exception:
+            paths = []
+        target = self._ext_target
+        if target is None and getattr(event, 'x_root', None) is not None:
+            target = self._drop_target_at(event.x_root, event.y_root, None)
+        elif target is None and self.connected:
+            target = dict(pane=self.remote, row=None, whole=True, dest=self.remote_path,
+                          label=posixpath.basename(self.remote_path) or '/')
+        self._ext_target = None
+        self._show_drop_target(None)
+        if not paths:
+            return 'copy'
+        if target is None:
+            if not self.connected:
+                self.toast('Not connected', 'Connect to your server first, then drop the files.', 'info')
+                self.show_card()
+            return 'copy'
+        if target.get('tab') is not None:
+            with self.using(target['tab']):
+                self.start_upload(paths, target['tab'].remote_path)
+        elif target['pane'] is self.remote:
+            self.start_upload(paths, target['dest'])
+        else:
+            self._copy_to_local(paths, target['dest'])
+        return 'copy'
+
+    def _copy_to_local(self, paths: List[str], dest: str):
+        """Explorer -> PC pane: copy the dropped items into the highlighted PC folder."""
+        import shutil
+        self.transfers.log(f'Copying {len(paths)} item(s) into {dest}')
+
+        def unique(path):
+            if not os.path.exists(path):
+                return path
+            root, ext = os.path.splitext(path)
+            n = 1
+            while True:
+                cand = f"{root} (copy{'' if n == 1 else ' ' + str(n)}){ext}"
+                if not os.path.exists(cand):
+                    return cand
+                n += 1
+
+        def work():
+            done, errors = 0, []
+            for p in paths:
+                try:
+                    target = unique(os.path.join(dest, os.path.basename(p.rstrip('\\/'))))
+                    if os.path.isdir(p):
+                        if os.path.abspath(dest).startswith(os.path.abspath(p) + os.sep):
+                            raise OSError('cannot copy a folder into itself')
+                        shutil.copytree(p, target)
+                    else:
+                        shutil.copy2(p, target)
+                    done += 1
+                    self.post(lambda t=target: self.transfers.log(f'Copied to {t}'))
+                except Exception as ex:
+                    errors.append(f'{os.path.basename(p)}: {ex}')
+
+            def fin():
+                self.local_refresh()
+                if errors:
+                    self.toast('Copy finished with errors', errors[0], 'error')
+                else:
+                    self.toast('Copied', f'{done} item(s) → {dest}', 'success')
+            self.post(fin)
+        self.spawn(work).start()
+
+    def on_close(self):
+        busy = [t for t in self.sessions if t.job and t.job.is_alive()]
+        if busy:
+            if not self.choose('Transfer running', 'A transfer is still running. Quit anyway? ModDrop remembers it and '
+                               'offers to continue where it stopped the next time you open it.',
+                               [('Keep going', False, 'plain'), ('Quit', True, 'danger')], icon='warn'):
+                return
+            for t in busy:
+                t.cancel_event.set()
+        n = sum(t.edit.count for t in self.sessions if t.edit)
+        if n:
+            if not self.choose('Files are open for editing',
+                               f"{n} file{'s are' if n != 1 else ' is'} still being watched. Quit now and later saves "
+                               f'are NOT uploaded.', [('Keep going', False, 'plain'), ('Quit', True, 'danger')],
+                               icon='warn'):
+                return
+        for t in self.sessions:
+            if t.edit:
+                try:
+                    t.edit.stop_all()
+                except Exception:
+                    pass
+            if t.browser:
+                try:
+                    t.browser.close()
+                except Exception:
+                    pass
+        self.destroy()
+
+
+def site_label(job: dict) -> str:
+    s = job.get('site', {})
+    return f"{s.get('username', '')}@{s.get('host', '?')}" if s.get('username') else s.get('host', '?')
+
+
+for _n in SESSION_ATTRS:
+    setattr(App, _n, _S(_n))
+
+
+def main():
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('ModDrop.ModUploader')
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    ctk.set_default_color_theme('green')
+    App().mainloop()
+
