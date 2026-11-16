@@ -1,4 +1,4 @@
-"""ModDrop - reusable widgets: dialogs, toasts, tooltips, the file pane."""
+"""MadDrop - reusable widgets: dialogs, toasts, tooltips, the file pane."""
 from __future__ import annotations
 
 import time
@@ -352,6 +352,21 @@ class Pane(ctk.CTkFrame):
                                     fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
                                     command=lambda: self.on_go(self.path_var.get()))
         self.go_btn.grid(row=0, column=1, padx=(6, 0))
+        # quick filter: type part of a name (or a pattern like *.xml) to show only matching rows
+        self.filter_var = tk.StringVar()
+        # (no textvariable: CustomTkinter hides the placeholder text when one is attached)
+        self.filter_entry = ctk.CTkEntry(pathrow, width=120, height=34, corner_radius=10,
+                                         font=app.f_small, fg_color=th.PANEL2, border_color=th.BORDER, border_width=1,
+                                         text_color=th.TEXT, placeholder_text='Filter…')
+        self.filter_entry.grid(row=0, column=2, padx=(6, 0))
+        Tooltip(self.filter_entry, 'Show only names containing this text (or matching a pattern like *.xml). '
+                                   'Esc clears it.')
+        self._all_rows = []
+        self._empty_text = 'This folder is empty'
+        self._filter_after = None
+        self.filter_var.trace_add('write', lambda *a: self._filter_soon())
+        self.filter_entry.bind('<KeyRelease>', lambda e: self._filter_typed(), add='+')
+        self.filter_entry.bind('<Escape>', lambda e: (self.clear_filter(), self.tree.focus_set(), 'break')[2])
 
         self.crumbs = ctk.CTkFrame(self, fg_color='transparent', height=26)
         self.crumbs.grid(row=2, column=0, sticky='ew', padx=12, pady=(0, 2))
@@ -405,8 +420,45 @@ class Pane(ctk.CTkFrame):
                               command=lambda t=target: self.on_go(t))
             b.pack(side='left', padx=1)
 
+    def _filter_typed(self):
+        txt = self.filter_entry.get()
+        if txt != self.filter_var.get():
+            self.filter_var.set(txt)
+
+    def clear_filter(self):
+        self.filter_entry.delete(0, 'end')
+        self.filter_var.set('')
+
+    def _filter_soon(self):
+        if self._filter_after is not None:
+            self.after_cancel(self._filter_after)
+        self._filter_after = self.after(120, self._apply_filter)
+
+    def _apply_filter(self):
+        self._filter_after = None
+        self._show_rows(self._all_rows, self._empty_text)
+
+    def _matches(self, name: str) -> bool:
+        f = self.filter_var.get().strip().lower()
+        if not f:
+            return True
+        if any(ch in f for ch in '*?['):
+            import fnmatch
+            return fnmatch.fnmatch(name.lower(), f)
+        return f in name.lower()
+
     def populate(self, rows: List[dict], empty_text: str = 'This folder is empty'):
         """rows: dict(iid, name, icon, size, mtime, is_dir). First row may be the '..' entry."""
+        self._all_rows = list(rows)
+        self._empty_text = empty_text
+        self._show_rows(rows, empty_text)
+
+    def _show_rows(self, rows: List[dict], empty_text: str):
+        if self.filter_var.get().strip():
+            shown = [r for r in rows if r['iid'] == '..' or self._matches(r['name'])]
+            if len(shown) < len(rows) and not [r for r in shown if r['iid'] != '..']:
+                empty_text = f"Nothing matches “{self.filter_var.get().strip()}”"
+            rows = shown
         self.clear_drop()
         self.tree.delete(*self.tree.get_children())
         self.row_meta = {r['iid']: r for r in rows}

@@ -1,4 +1,4 @@
-"""ModDrop - the window. All transfer logic lives in mod_core.py."""
+"""MadDrop - the window. All transfer logic lives in mod_core.py."""
 from __future__ import annotations
 
 import collections
@@ -23,6 +23,7 @@ import mod_core as core
 import mod_sites
 import mod_sync as sy
 import mod_tools as mt
+import mad_update
 import moddrop_theme as th
 from moddrop_dialogs import EditingDialog, PreviewWindow, SiteManagerDialog, SyncDialog, master_dialog
 from moddrop_widgets import (Icons, Pane, Segmented, Toasts, Tooltip, apply_tree_style, choose, prompt, Dialog,
@@ -50,7 +51,10 @@ HINTS = {
 CONFLICT_LABELS = {'Always ask': 'ask', 'Overwrite': 'overwrite', 'Skip': 'skip', 'Overwrite if newer': 'newer'}
 CONFLICT_NAMES = {v: k for k, v in CONFLICT_LABELS.items()}
 DEFAULT_SETTINGS = {'appearance': 'dark', 'game_mods': False, 'reopen_last': False, 'workers': core.DEFAULT_WORKERS,
-                    'skip_junk': True, 'conflict': 'ask'}
+                    'skip_junk': True, 'conflict': 'ask', 'up_limit_kb': 0, 'down_limit_kb': 0,
+                    'check_updates': True, 'skip_version': '', 'editor': '', 'split_x': 0.5, 'split_y': 0}
+EDITOR_CHOICES = {'Best text editor (Notepad++ / VS Code / Notepad)': '', 'Windows default program': 'windows',
+                  'Notepad': 'notepad.exe'}
 
 
 def fmt_speed(bps: float) -> str:
@@ -122,6 +126,7 @@ class TransferPanel(ctk.CTkFrame):
         self.sess = sess
         self.rows = collections.OrderedDict()
         self.current = None
+        self.paused = False
         self.samples = collections.deque(maxlen=80)
         self.expanded = True
         self.active = False
@@ -130,6 +135,7 @@ class TransferPanel(ctk.CTkFrame):
         self.queued = collections.OrderedDict()
         self._q_after = None
         self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
 
         head = ctk.CTkFrame(self, fg_color='transparent')
         head.grid(row=0, column=0, sticky='ew', padx=14, pady=(10, 4))
@@ -160,11 +166,13 @@ class TransferPanel(ctk.CTkFrame):
         self.body = ctk.CTkFrame(self, fg_color='transparent')
         self.body.grid(row=1, column=0, sticky='nsew', padx=14, pady=(0, 12))
         self.body.columnconfigure(0, weight=1)
+        self.body.rowconfigure(0, weight=1)
 
         # transfers view
         self.tview = ctk.CTkFrame(self.body, fg_color='transparent')
         self.tview.grid(row=0, column=0, sticky='nsew')
         self.tview.columnconfigure(0, weight=1)
+        self.tview.rowconfigure(2, weight=1)
         top = ctk.CTkFrame(self.tview, fg_color='transparent')
         top.grid(row=0, column=0, sticky='ew')
         top.columnconfigure(0, weight=1)
@@ -174,7 +182,13 @@ class TransferPanel(ctk.CTkFrame):
                                         fg_color='transparent', border_width=1, border_color=th.DANGER,
                                         text_color=th.DANGER, hover_color=th.PANEL3, state='disabled',
                                         command=app.cancel_job)
-        self.cancel_btn.grid(row=0, column=2, rowspan=2, padx=(12, 0))
+        self.cancel_btn.grid(row=0, column=3, rowspan=2, padx=(8, 0))
+        self.pause_btn = ctk.CTkButton(top, text='Pause', width=92, height=28, corner_radius=9, font=app.f_bold,
+                                       fg_color='transparent', border_width=1, border_color=th.BORDER,
+                                       text_color=th.MUTED, hover_color=th.PANEL3, state='disabled',
+                                       image=app.icons.glyph('pause', 13), compound='left', command=self.toggle_pause)
+        self.pause_btn.grid(row=0, column=2, rowspan=2, padx=(12, 0))
+        Tooltip(self.pause_btn, 'Pause this tab\'s transfer (connections stay open). Press again to continue.')
         self.retry_btn = ctk.CTkButton(top, text='Retry failed', width=110, height=28, corner_radius=9,
                                        font=app.f_bold, fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER,
                                        text_color=th.ACCENT_TEXT, command=self._do_retry)
@@ -190,8 +204,8 @@ class TransferPanel(ctk.CTkFrame):
                                      justify='left')
         self.scan_lbl.grid(row=1, column=0, sticky='ew', pady=(0, 4))
         self.scan_lbl.grid_remove()
-        self.list = ctk.CTkScrollableFrame(self.tview, height=150, fg_color=th.PANEL2, corner_radius=10)
-        self.list.grid(row=2, column=0, sticky='ew')
+        self.list = ctk.CTkScrollableFrame(self.tview, height=110, fg_color=th.PANEL2, corner_radius=10)
+        self.list.grid(row=2, column=0, sticky='nsew')
         # waiting files: a few compact lines at the bottom of the list
         self.qbox = ctk.CTkFrame(self.list, fg_color='transparent')
         self.qlabels = [ctk.CTkLabel(self.qbox, text='', font=app.f_small, text_color=th.MUTED, anchor='w')
@@ -216,7 +230,7 @@ class TransferPanel(ctk.CTkFrame):
 
         # log view
         self.lview = ctk.CTkFrame(self.body, fg_color='transparent')
-        self.log_box = ctk.CTkTextbox(self.lview, height=150, fg_color=th.PANEL2, text_color=th.TEXT,
+        self.log_box = ctk.CTkTextbox(self.lview, height=110, fg_color=th.PANEL2, text_color=th.TEXT,
                                       font=app.f_mono, corner_radius=10, wrap='word')
         self.log_box.pack(fill='both', expand=True)
         self.log_box.configure(state='disabled')
@@ -238,6 +252,36 @@ class TransferPanel(ctk.CTkFrame):
         else:
             self.body.grid_remove()
         self.collapse_btn.configure(image=self.app.icons.glyph('chev_down' if self.expanded else 'chev_up', 17))
+        hook = getattr(self.app, '_on_panel_toggle', None)
+        if hook:
+            hook(self)
+
+    def toggle_pause(self):
+        ctl = self.sess.cancel_event if self.sess is not None else None
+        if ctl is None or not self.active:
+            return
+        if ctl.paused:
+            ctl.resume()
+            self.paused = False
+            self.log('Resumed.')
+        else:
+            ctl.pause()
+            self.paused = True
+            self.log('Paused - press Resume to continue. (Servers may drop idle connections after a few '
+                     'minutes; MadDrop reconnects and carries on from where it stopped.)')
+        self._paint_pause()
+
+    def _paint_pause(self):
+        if self.paused:
+            self.pause_btn.configure(text='Resume', image=self.app.icons.glyph('play', 13, on_accent=True),
+                                     fg_color=th.ACCENT, text_color=th.ACCENT_TEXT, hover_color=th.ACCENT_HOVER,
+                                     border_color=th.ACCENT)
+            self.stats.configure(text='Paused  ·  ' + self.stats.cget('text').replace('Paused  ·  ', ''),
+                                 text_color=th.RUST)
+        else:
+            self.pause_btn.configure(text='Pause', image=self.app.icons.glyph('pause', 13), fg_color='transparent',
+                                     text_color=th.TEXT if self.active else th.MUTED, hover_color=th.PANEL3,
+                                     border_color=th.BORDER)
 
     def show_transfers(self):
         self.tabs.set('Transfers')
@@ -363,12 +407,20 @@ class TransferPanel(ctk.CTkFrame):
         self.over_bar.set(0)
         self.stats.configure(text=f'{title} …', text_color=th.TEXT)
         self.cancel_btn.configure(state='normal', border_color=th.DANGER, text_color=th.DANGER)
+        self.paused = False
+        self.pause_btn.configure(state='normal')
+        self._paint_pause()
         self.t0 = time.time()
         self.show_transfers()
 
     def end(self, summary: str, ok: bool):
         self.active = False
         self.cancel_btn.configure(state='disabled', border_color=th.BORDER, text_color=th.MUTED)
+        if self.sess is not None and getattr(self.sess.cancel_event, 'paused', False):
+            self.sess.cancel_event.resume()
+        self.paused = False
+        self._paint_pause()
+        self.pause_btn.configure(state='disabled')
         self.stats.configure(text=summary, text_color=th.ACCENT if ok else th.DANGER)
         if ok:
             self.over_bar.set(1)
@@ -457,6 +509,12 @@ class TransferPanel(ctk.CTkFrame):
             txt += f'  ·  {self.conns[0]} connections'
         if self.failed_count:
             txt += f'  ·  {self.failed_count} failed'
+        if self.paused:
+            self.stats.configure(text='Paused  ·  ' + txt, text_color=th.RUST)
+            return
+        lim = self.app.limits_text() if hasattr(self.app, 'limits_text') else ''
+        if lim:
+            txt += f'  ·  {lim}'
         self.stats.configure(text=txt, text_color=th.TEXT)
 
 
@@ -514,6 +572,24 @@ class ConnectCard(ctk.CTkFrame):
         ctk.CTkLabel(right, text='PORT', font=app.f_tiny, text_color=th.MUTED, anchor='w').pack(anchor='w')
         ctk.CTkEntry(right, textvariable=sess.v_port, width=96, height=34, corner_radius=10, font=app.f_mono,
                      fg_color=th.PANEL2, border_color=th.BORDER).pack(anchor='w', pady=(2, 0))
+        self.proto_row = row
+
+        # SFTP only: private key file (password box then holds the key's passphrase, if it has one)
+        self.key_row = ctk.CTkFrame(self, fg_color='transparent')
+        ctk.CTkLabel(self.key_row, text='SSH KEY  (optional - leave empty to log in with the password)',
+                     font=app.f_tiny, text_color=th.MUTED, anchor='w').pack(fill='x')
+        kr = ctk.CTkFrame(self.key_row, fg_color='transparent')
+        kr.pack(fill='x', pady=(2, 0))
+        self.key_entry = ctk.CTkEntry(kr, textvariable=sess.v_key, height=34, corner_radius=10, font=app.f_small,
+                                      fg_color=th.PANEL2, border_color=th.BORDER,
+                                      placeholder_text='C:\\Users\\you\\.ssh\\id_ed25519')
+        self.key_entry.pack(side='left', fill='x', expand=True)
+        ctk.CTkButton(kr, text='Browse…', width=86, height=34, corner_radius=10, font=app.f_small,
+                      fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                      image=app.icons.glyph('key', 15), compound='left',
+                      command=app.browse_key).pack(side='left', padx=(6, 0))
+        self.key_row.pack(fill='x', pady=(10, 0), after=row, **pad)
+        sess.v_proto.trace_add('write', lambda *a: self.show_key_row(sess.v_proto.get() == 'SFTP'))
 
         cols = ctk.CTkFrame(self, fg_color='transparent')
         cols.pack(fill='x', pady=(10, 0), **pad)
@@ -568,12 +644,18 @@ class ConnectCard(ctk.CTkFrame):
         col = {'info': th.MUTED, 'ok': th.OK, 'error': th.DANGER, 'busy': th.RUST}[kind]
         self.msg.configure(text=text, text_color=col)
 
+    def show_key_row(self, show: bool):
+        if show and not self.key_row.winfo_ismapped():
+            self.key_row.pack(fill='x', pady=(10, 0), padx=26, after=self.proto_row)
+        elif not show:
+            self.key_row.pack_forget()
+
 
 class SettingsDialog(Dialog):
     def __init__(self, app):
-        super().__init__(app, 'Settings', 460)
-        body = ctk.CTkFrame(self, fg_color='transparent')
-        body.pack(fill='both', expand=True, padx=22, pady=(20, 8))
+        super().__init__(app, 'Settings', 500)
+        body = ctk.CTkScrollableFrame(self, fg_color='transparent', height=min(640, int(app.winfo_height() * 0.72)))
+        body.pack(fill='both', expand=True, padx=(22, 8), pady=(20, 8))
         ctk.CTkLabel(body, text='Settings', font=app.f_title, text_color=th.TEXT, anchor='w').pack(fill='x')
 
         def section(text):
@@ -590,10 +672,27 @@ class SettingsDialog(Dialog):
         self.slider.set(app.v_workers.get())
         self.slider.pack(fill='x', pady=(6, 0))
         ctk.CTkLabel(body, text='More connections move lots of small files much faster (default 3). Some hosts limit '
-                                'logins - ModDrop drops back on its own if the server says no. Applies to the next '
+                                'logins - MadDrop drops back on its own if the server says no. Applies to the next '
                                 'transfer.', font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
                      wraplength=410).pack(fill='x', pady=(2, 0))
         self.app = app
+
+        section('SPEED LIMIT  (0 = no limit)')
+        lim = ctk.CTkFrame(body, fg_color='transparent')
+        lim.pack(fill='x')
+        self.v_up = tk.StringVar(value=str(app.settings.get('up_limit_kb', 0) or 0))
+        self.v_down = tk.StringVar(value=str(app.settings.get('down_limit_kb', 0) or 0))
+        for text, var in (('Upload', self.v_up), ('Download', self.v_down)):
+            ctk.CTkLabel(lim, text=text, font=app.f_base, text_color=th.TEXT).pack(side='left', padx=(0, 6))
+            e = ctk.CTkEntry(lim, textvariable=var, width=80, height=30, corner_radius=8, font=app.f_mono,
+                             fg_color=th.PANEL2, border_color=th.BORDER)
+            e.pack(side='left')
+            ctk.CTkLabel(lim, text='KB/s', font=app.f_small, text_color=th.MUTED).pack(side='left', padx=(4, 18))
+            var.trace_add('write', lambda *a: self._limits_changed())
+        ctk.CTkLabel(body, text='Handy when an upload would otherwise slow down the game server or your stream. '
+                                'Applies right away, even to a transfer that is running. 1024 KB/s = 1 MB/s.',
+                     font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
+                     wraplength=410).pack(fill='x', pady=(4, 0))
 
         section('TRANSFERS')
         ctk.CTkSwitch(body, text='Skip junk files and folders', variable=app.v_junk, font=app.f_base,
@@ -623,6 +722,39 @@ class SettingsDialog(Dialog):
                           command=app.on_settings_changed).pack(anchor='w', pady=(14, 0))
             ctk.CTkLabel(body, text=tip, font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
                          wraplength=380).pack(fill='x', padx=48)
+        section('EDIT IN PLACE')
+        cur = app.settings.get('editor', '')
+        names = list(EDITOR_CHOICES)
+        label = next((k for k, v in EDITOR_CHOICES.items() if v == cur), None)
+        if label is None:
+            label = os.path.basename(cur) or names[0]
+            names.append(label)
+        names.append('Choose a program…')
+        self.v_editor = tk.StringVar(value=label)
+        self.editor_menu = ctk.CTkOptionMenu(body, values=names, variable=self.v_editor, height=32,
+                                             fg_color=th.PANEL3, button_color=th.PANEL3, button_hover_color=th.BORDER,
+                                             text_color=th.TEXT, font=app.f_base, dynamic_resizing=False, width=410,
+                                             command=self._editor_picked)
+        self.editor_menu.pack(anchor='w')
+        ctk.CTkLabel(body, text='What opens a server file when you press Edit (Enter / double-click). Files with '
+                                'no Windows program fall back to Notepad.', font=app.f_small, text_color=th.MUTED,
+                     anchor='w', justify='left', wraplength=410).pack(fill='x', pady=(4, 0))
+
+        section('UPDATES')
+        upd = ctk.CTkFrame(body, fg_color='transparent')
+        upd.pack(fill='x')
+        self.v_check = tk.BooleanVar(value=bool(app.settings.get('check_updates', True)))
+        ctk.CTkSwitch(upd, text='Check for updates when MadDrop starts', variable=self.v_check, font=app.f_base,
+                      progress_color=th.ACCENT, text_color=th.TEXT,
+                      command=self._check_toggled).pack(side='left')
+        ctk.CTkButton(body, text='Check for updates now', height=32, corner_radius=9, font=app.f_small,
+                      fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                      image=app.icons.glyph('download', 15), compound='left',
+                      command=lambda: app.check_updates(manual=True)).pack(anchor='w', pady=(8, 0))
+        ctk.CTkLabel(body, text=f'Updates come from github.com/{mad_update.REPO} (Releases). Your sites, '
+                                f'passwords and settings are kept.', font=app.f_small, text_color=th.MUTED,
+                     anchor='w', justify='left', wraplength=410).pack(fill='x', pady=(4, 0))
+
         section('SECURITY')
         be = app.store.vault.backend
         ctk.CTkLabel(body, text='Saved passwords are encrypted with Windows (DPAPI): only your Windows account can read them.'
@@ -634,6 +766,11 @@ class SettingsDialog(Dialog):
                           fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
                           image=app.icons.glyph('key', 15), compound='left',
                           command=app.change_master).pack(anchor='w', pady=(8, 0))
+        n_known = len(core.TRUST._load())
+        ctk.CTkLabel(body, text=f'Trusted servers: {n_known} (host keys / certificates you confirmed). If a server\'s '
+                                f'identity ever changes MadDrop stops and asks before sending anything.',
+                     font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
+                     wraplength=410).pack(fill='x', pady=(10, 0))
         ctk.CTkLabel(body, text=f'Profiles file: {app.store.path}', font=app.f_tiny, text_color=th.MUTED, anchor='w',
                      wraplength=410, justify='left').pack(fill='x', pady=(18, 0))
         ctk.CTkLabel(body, text=f'{th.APP_TITLE} {core.APP_VERSION}', font=app.f_tiny, text_color=th.MUTED,
@@ -649,6 +786,40 @@ class SettingsDialog(Dialog):
         if n != self.app.v_workers.get():
             self.app.v_workers.set(n)
             self.app.on_settings_changed()
+
+    def _limits_changed(self):
+        def num(v):
+            try:
+                return max(0, int(float(v.get().strip() or 0)))
+            except ValueError:
+                return None
+        up, down = num(self.v_up), num(self.v_down)
+        if up is None or down is None:
+            return
+        self.app.settings['up_limit_kb'] = up
+        self.app.settings['down_limit_kb'] = down
+        self.app.apply_limits()
+        self.app._save_settings()
+
+    def _editor_picked(self, label):
+        if label == 'Choose a program…':
+            from tkinter import filedialog
+            path = filedialog.askopenfilename(parent=self, title='Program to edit server files with',
+                                              filetypes=[('Programs', '*.exe'), ('All files', '*.*')])
+            if not path:
+                cur = self.app.settings.get('editor', '')
+                self.v_editor.set(next((k for k, v in EDITOR_CHOICES.items() if v == cur),
+                                       os.path.basename(cur) or list(EDITOR_CHOICES)[0]))
+                return
+            self.app.settings['editor'] = path
+            self.v_editor.set(os.path.basename(path))
+        else:
+            self.app.settings['editor'] = EDITOR_CHOICES.get(label, self.app.settings.get('editor', ''))
+        self.app._save_settings()
+
+    def _check_toggled(self):
+        self.app.settings['check_updates'] = bool(self.v_check.get())
+        self.app._save_settings()
 
 
 class _S:
@@ -666,7 +837,7 @@ class _S:
 SESSION_ATTRS = ('remote', 'transfers', 'card', 'remote_empty', 'browser', 'browse_lock', 'remote_path',
                  'remote_entries', 'conn', 'connected', 'job', 'cancel_event', 'job_queue', '_conflict_dlg',
                  'v_preset', 'v_profile', 'v_proto', 'v_host', 'v_port', 'v_user', 'v_pass', 'v_save_profile',
-                 'v_profile_name', 'v_save_pw')
+                 'v_profile_name', 'v_save_pw', 'v_key')
 
 
 class Session:
@@ -685,7 +856,7 @@ class Session:
         self.connected = False
         self.connecting = False
         self.job = None
-        self.cancel_event = threading.Event()
+        self.cancel_event = core.Control()
         self.job_queue = []
         self._conflict_dlg = None
         self.status = ('off', 'Not connected')
@@ -703,6 +874,7 @@ class Session:
         self.v_save_profile = tk.BooleanVar(value=False)
         self.v_profile_name = tk.StringVar()
         self.v_save_pw = tk.BooleanVar(value=False)
+        self.v_key = tk.StringVar()
 
         self.remote = Pane(app, 'Server', 'not connected',
                            [('up', 'Up one folder  (Backspace)', app.remote_up),
@@ -777,6 +949,7 @@ class App(*_BASES):
         self.settings = dict(DEFAULT_SETTINGS)
         self.settings.update(self.store.data.get('settings', {}))
         self.store.data['settings'] = self.settings
+        self.apply_limits()
         ctk.set_appearance_mode(self.settings['appearance'])
         self.mode = self.settings['appearance']
         self.title(th.APP_TITLE)
@@ -833,6 +1006,7 @@ class App(*_BASES):
         self.local_go(str(start if start.is_dir() else Path.home()))
         self.apply_preset(first=True)
         self.show_card()
+        self.after(250, self._restore_splits)
         self.after(500, self._startup)
 
     # -- tabs / threads ----------------------------------------------------------------------
@@ -922,7 +1096,7 @@ class App(*_BASES):
         inner = ctk.CTkFrame(hdr, fg_color='transparent')
         inner.pack(fill='both', expand=True, padx=18)
         ctk.CTkLabel(inner, text='', image=ctk.CTkImage(th.draw_logo(96), size=(38, 38))).pack(side='left', pady=10)
-        ctk.CTkLabel(inner, text='Mod', font=self.f_logo, text_color=th.TEXT).pack(side='left', padx=(10, 0))
+        ctk.CTkLabel(inner, text='Mad', font=self.f_logo, text_color=th.TEXT).pack(side='left', padx=(10, 0))
         ctk.CTkLabel(inner, text='Drop', font=self.f_logo, text_color=th.ACCENT).pack(side='left')
         ctk.CTkLabel(inner, text=th.TAGLINE, font=self.f_small, text_color=th.MUTED).pack(side='left', padx=(14, 0),
                                                                                          pady=(5, 0))
@@ -968,13 +1142,32 @@ class App(*_BASES):
                                       border_color=th.BORDER, command=self.plus_menu)
         Tooltip(self.plus_btn, 'New tab  (Ctrl+T)')
 
-        # the two panes
-        main = ctk.CTkFrame(self, fg_color='transparent')
-        main.grid(row=2, column=0, sticky='nsew', padx=16, pady=(8, 8))
+        # FileZilla-style layout: drag the gaps to resize. Top/bottom split (file panes | transfers),
+        # and inside the top a left/right split (PC pane + buttons | server pane). Sizes are remembered.
+        sash = dict(bd=0, sashwidth=10, sashrelief='flat', opaqueresize=True, showhandle=False, borderwidth=0,
+                    bg=self._mode_color(th.BG))
+        self.vsplit = tk.PanedWindow(self, orient='vertical', **sash)
+        self.vsplit.grid(row=2, column=0, sticky='nsew', padx=16, pady=(8, 14))
+        main = ctk.CTkFrame(self.vsplit, fg_color=th.BG, corner_radius=0)
         self.main = main
-        main.columnconfigure(0, weight=1, uniform='p')
-        main.columnconfigure(2, weight=1, uniform='p')
-        main.rowconfigure(0, weight=1)
+        self.bottom_slot = ctk.CTkFrame(self.vsplit, fg_color=th.BG, corner_radius=0, height=280)
+        self.bottom_slot.columnconfigure(0, weight=1)
+        self.bottom_slot.rowconfigure(0, weight=1)
+        self.vsplit.add(main, minsize=260, stretch='always')
+        self.vsplit.add(self.bottom_slot, minsize=58, height=280, stretch='never')
+        self.hsplit = tk.PanedWindow(main, orient='horizontal', **sash)
+        self.hsplit.pack(fill='both', expand=True)
+        self.left_slot = ctk.CTkFrame(self.hsplit, fg_color=th.BG, corner_radius=0)
+        self.left_slot.columnconfigure(0, weight=1)
+        self.left_slot.rowconfigure(0, weight=1)
+        self.remote_slot = ctk.CTkFrame(self.hsplit, fg_color=th.BG, corner_radius=0)
+        self.remote_slot.columnconfigure(0, weight=1)
+        self.remote_slot.rowconfigure(0, weight=1)
+        self.hsplit.add(self.left_slot, minsize=380, stretch='always')
+        self.hsplit.add(self.remote_slot, minsize=300, stretch='always')
+        for pw in (self.vsplit, self.hsplit):
+            pw.bind('<ButtonRelease-1>', lambda e: self.after(10, self._save_splits), add='+')
+        self._panel_h = None
         self.local = Pane(self, 'This PC', 'your files',
                           [('home', 'Home / Downloads', self.local_home),
                            ('up', 'Up one folder  (Backspace)', self.local_up),
@@ -982,7 +1175,8 @@ class App(*_BASES):
                            ('newfolder', 'New folder', self.local_newfolder)],
                           on_open=self.local_open, on_go=self.local_go, on_up=self.local_up,
                           on_selection=self.on_local_selection)
-        self.local.grid(in_=main, row=0, column=0, sticky='nsew')
+        self.local.grid(in_=self.left_slot, row=0, column=0, sticky='nsew')
+        self.local.lift()
         self.panes = [self.local]
         self._wire_pane('local', self.local)
 
@@ -991,8 +1185,8 @@ class App(*_BASES):
         self.badges.pack(side='right')
 
         # middle column: the two big buttons
-        mid = ctk.CTkFrame(main, fg_color='transparent', width=104)
-        mid.grid(row=0, column=1, sticky='ns', padx=10)
+        mid = ctk.CTkFrame(self.left_slot, fg_color='transparent', width=104)
+        mid.grid(row=0, column=1, sticky='ns', padx=(10, 0))
         mid.grid_propagate(False)
         mid.rowconfigure((0, 3), weight=1)
         self.up_btn = ctk.CTkButton(mid, text='Upload', image=self.icons.glyph('arrow_right', 26, on_accent=True),
@@ -1013,6 +1207,13 @@ class App(*_BASES):
         pane.tree.bind('<Button-1>', lambda e, n=name: setattr(self, 'active_pane', n), add='+')
         pane.tree.bind('<Motion>', lambda e, n=name, p=pane: self._hover_row(n, p, e), add='+')
         pane.tree.bind('<Leave>', lambda e, n=name, p=pane: self._hover_row(n, p, None), add='+')
+        pane.tree.bind('<Button-3>', lambda e, n=name, p=pane: self._context_menu(n, p, e), add='+')
+        pane.tree.bind('<Shift-F10>', lambda e, n=name, p=pane: self._context_menu(n, p, None), add='+')
+        try:
+            # the Menu key on the keyboard (Windows only)
+            pane.tree.bind('<App>', lambda e, n=name, p=pane: self._context_menu(n, p, None), add='+')
+        except tk.TclError:
+            pass
 
     def new_session(self, show_card: bool = True) -> 'Session':
         self._session_no += 1
@@ -1061,8 +1262,10 @@ class App(*_BASES):
             old.card_visible = bool(old.card.winfo_ismapped())
             old.card.place_forget()
         self.cur = sess
-        sess.remote.grid(in_=self.main, row=0, column=2, sticky='nsew')
-        sess.transfers.grid(row=3, column=0, sticky='ew', padx=16, pady=(0, 14))
+        sess.remote.grid(in_=self.remote_slot, row=0, column=0, sticky='nsew')
+        sess.remote.lift()
+        sess.transfers.grid(in_=self.bottom_slot, row=0, column=0, sticky='nsew')
+        sess.transfers.lift()
         if sess.card_visible and old is not sess:
             sess.card.place(relx=0.5, rely=0.5, anchor='center')
             sess.card.lift()
@@ -1145,6 +1348,8 @@ class App(*_BASES):
                 with self.using(t):
                     self._show_remote(t.remote_path, list(t.remote_entries.values()))
         self._paint_tabs()
+        for pw in (self.vsplit, self.hsplit):
+            pw.configure(bg=self._mode_color(th.BG))
 
     def toggle_theme(self):
         self.set_appearance('light' if self.mode == 'dark' else 'dark')
@@ -1201,7 +1406,7 @@ class App(*_BASES):
         if self.active_pane == 'remote':
             self.delete_selected()
         else:
-            self.toast('Local files are never deleted', 'Delete only works in the Server pane.', 'info')
+            self.local_delete(self.local_selected_paths())
 
     def _hover_row(self, name, pane, event):
         prev = self._hover.get(name)
@@ -1320,7 +1525,7 @@ class App(*_BASES):
             if self.store.plain_count():
                 v = self.store.vault
                 if v.uses_master and not v.unlocked:
-                    msg = ('Old versions saved passwords as plain text. ModDrop now encrypts them. '
+                    msg = ('Old versions saved passwords as plain text. MadDrop now encrypts them. '
                            + ('Enter your master password to do that now.' if v.has_master
                               else 'Choose a master password to encrypt them (you type it once per session).'))
                     if self.choose('Encrypt your saved passwords', msg,
@@ -1338,6 +1543,11 @@ class App(*_BASES):
             self._offer_resume()
         except Exception:
             traceback.print_exc()
+        if ADOPTED:
+            self.toast('Your ModDrop sites came along', f'Copied your saved sites from {ADOPTED} - '
+                       f'passwords, folders and notes included.', 'success')
+        if self.settings.get('check_updates', True):
+            self.after(4000, lambda: self.check_updates(manual=False))
 
     # -- sites -------------------------------------------------------------------------------
     def collect(self) -> Optional[core.ConnectionSettings]:
@@ -1353,7 +1563,9 @@ class App(*_BASES):
         except ValueError:
             self.card.set_message('The port must be a number such as 21, 22 or 8821.', 'error')
             return None
-        return core.ConnectionSettings(self.v_proto.get(), host, port, self.v_user.get().strip(), self.v_pass.get())
+        key = self.v_key.get().strip() if self.v_proto.get() == 'SFTP' else ''
+        return core.ConnectionSettings(self.v_proto.get(), host, port, self.v_user.get().strip(), self.v_pass.get(),
+                                       key_file=key)
 
     def _refresh_profiles(self):
         """Kept for the dialogs: the saved-site list now lives in the Site manager."""
@@ -1399,6 +1611,7 @@ class App(*_BASES):
         self.v_host.set(prof.get('host', ''))
         self.v_port.set(str(prof.get('port', core.DEFAULT_PORTS[self.v_proto.get()])))
         self.v_user.set(prof.get('username', ''))
+        self.v_key.set(prof.get('key_file', ''))
         pw = password if password is not None else self._site_password(name) or ''
         self.v_pass.set(pw)
         self.v_save_pw.set(self.store.has_password(name))
@@ -1420,7 +1633,7 @@ class App(*_BASES):
         if new_tab or self.sess.connected or self.sess.connecting:
             self.new_session(show_card=False)
         self._load_site(name, prof, password=password)
-        if self.v_pass.get() or not self.store.has_password(name):
+        if self.v_pass.get() or not self.store.has_password(name) or self.v_key.get().strip():
             self.connect()
         else:
             self.show_card()
@@ -1432,7 +1645,7 @@ class App(*_BASES):
         prof = {'preset': self.v_preset.get(), 'protocol': s.protocol, 'host': s.host, 'port': s.port,
                 'username': s.username, 'last_remote_path': old.get('last_remote_path', ''),
                 'folder': old.get('folder', ''), 'notes': old.get('notes', ''), 'local_dir': old.get('local_dir', ''),
-                'remote_dir': old.get('remote_dir', '')}
+                'remote_dir': old.get('remote_dir', ''), 'key_file': self.v_key.get().strip()}
         saved_pw = False
         try:
             if self.v_save_pw.get() and s.password and self.ensure_vault(create=True):
@@ -1462,7 +1675,11 @@ class App(*_BASES):
         self.card.set_message(f'Testing {s.protocol} connection to {s.host}:{s.port} …', 'busy')
 
         def work():
-            ok, msg = core.test_connection(s)
+            try:
+                ok, msg = core.test_connection(s)
+            except core.TrustError as te:
+                self.post(lambda te=te: self._trust_prompt(te, self.test_conn))
+                return
             self.post(lambda: self.card.set_message(msg, 'ok' if ok else 'error'))
         self.spawn(work).start()
 
@@ -1514,6 +1731,8 @@ class App(*_BASES):
                     entries = r.listdir(start)
                     self.browser = r
                     self.post(lambda: self._connected(start, entries))
+                except core.TrustError as te:
+                    self.post(lambda te=te: self._trust_prompt(te, self.connect))
                 except Exception as e:
                     msg = core.friendly_error(e, s.host, s.port, s.protocol)
                     self.post(lambda: self._connect_failed(msg))
@@ -1801,6 +2020,9 @@ class App(*_BASES):
 
     def rename_selected(self):
         if self.active_pane != 'remote':
+            sel = self.local_selected_paths()
+            if len(sel) == 1:
+                self.local_rename(sel[0])
             return
         sel = self.selected_remote()
         if len(sel) != 1:
@@ -1990,9 +2212,10 @@ class App(*_BASES):
                 continue
             if not pw and self.store.has_password(name):
                 continue
-            if not pw:
+            if not pw and not prof.get('key_file'):
                 continue
-            return core.ConnectionSettings(prof.get('protocol', 'SFTP'), key[0], key[1], key[2], pw)
+            return core.ConnectionSettings(prof.get('protocol', 'SFTP'), key[0], key[1], key[2], pw or '',
+                                           key_file=prof.get('key_file', ''))
         return None
 
     def _run_saved_job(self, job):
@@ -2250,7 +2473,9 @@ class App(*_BASES):
         self.job.start()
 
     # -- edit in place -----------------------------------------------------------------------
-    opener = staticmethod(mt.default_opener)
+    def opener(self, path: str):
+        """Open a downloaded server file for editing (see Settings > Edit in place)."""
+        mt.default_opener(path, self.settings.get('editor', ''))
 
     def _make_edit_manager(self, sess: 'Session'):
         c = sess.conn
@@ -2279,7 +2504,7 @@ class App(*_BASES):
         for n in names:
             self.edit_remote_path(core.rjoin(self.remote_path, n))
 
-    def edit_remote_path(self, path: str, sess: Optional['Session'] = None):
+    def edit_remote_path(self, path: str, sess: Optional['Session'] = None, opener=None):
         sess = sess or self.sess
         if sess.edit is None:
             self.toast('Not connected', 'Connect first.', 'info')
@@ -2289,7 +2514,7 @@ class App(*_BASES):
 
         def work():
             try:
-                mgr.start(path)
+                mgr.start(path, opener=opener)
             except Exception as e:
                 c = sess.conn
                 msg = core.friendly_error(e, c.host, c.port, c.protocol) if c else str(e)
@@ -2310,7 +2535,10 @@ class App(*_BASES):
             self.toast('Saved to the server', f'{name} was uploaded.', 'success')
             sess.transfers.log(f'Uploaded {es.remote} after you saved it')
         elif ev == 'error':
-            self.toast(f'Could not upload {name}', text or es.error, 'error')
+            if text and text.startswith('Could not open'):
+                self.toast(f'Could not open {name}', text, 'error')
+            else:
+                self.toast(f'Could not upload {name}', text or es.error, 'error')
             sess.transfers.log(f'Edit upload FAILED for {es.remote}: {text or es.error}')
         elif ev == 'closed':
             sess.transfers.log(f'Stopped watching {es.remote}')
@@ -2396,7 +2624,7 @@ class App(*_BASES):
             s, d = src.conn, dst.conn
             dest_dir = dst.remote_path
             src.job_id = None
-        tmp = tempfile.mkdtemp(prefix='moddrop_xfer_')
+        tmp = tempfile.mkdtemp(prefix='maddrop_xfer_')
 
         def work():
             try:
@@ -2684,7 +2912,7 @@ class App(*_BASES):
     def on_close(self):
         busy = [t for t in self.sessions if t.job and t.job.is_alive()]
         if busy:
-            if not self.choose('Transfer running', 'A transfer is still running. Quit anyway? ModDrop remembers it and '
+            if not self.choose('Transfer running', 'A transfer is still running. Quit anyway? MadDrop remembers it and '
                                'offers to continue where it stopped the next time you open it.',
                                [('Keep going', False, 'plain'), ('Quit', True, 'danger')], icon='warn'):
                 return
@@ -2710,6 +2938,534 @@ class App(*_BASES):
                     pass
         self.destroy()
 
+    # -- layout: draggable splits ------------------------------------------------------------
+    def _mode_color(self, c):
+        if isinstance(c, (tuple, list)):
+            return c[1] if ctk.get_appearance_mode().lower() == 'dark' else c[0]
+        return c
+
+    def _restore_splits(self):
+        try:
+            self.update_idletasks()
+            w = self.hsplit.winfo_width()
+            fx = float(self.settings.get('split_x') or 0.5)
+            if w > 100:
+                self.hsplit.sash_place(0, int(w * min(0.8, max(0.2, fx))), 1)
+            h = self.vsplit.winfo_height()
+            ph = int(self.settings.get('split_y') or 0)
+            if h > 200 and ph:
+                self.vsplit.sash_place(0, 1, max(260, h - max(58, min(ph, h - 260))))
+        except tk.TclError:
+            pass
+
+    def _save_splits(self):
+        try:
+            w = self.hsplit.winfo_width()
+            if w > 100:
+                self.settings['split_x'] = round(self.hsplit.sash_coord(0)[0] / w, 3)
+            h = self.vsplit.winfo_height()
+            y = self.vsplit.sash_coord(0)[1]
+            if self.cur is not None and self.cur.transfers.expanded and h > 200:
+                self.settings['split_y'] = max(58, h - y)
+            self._save_settings()
+        except (tk.TclError, IndexError):
+            pass
+
+    def _on_panel_toggle(self, panel):
+        """Collapsing the Transfers panel gives its space back to the file panes."""
+        if panel is not getattr(self.cur, 'transfers', None):
+            return
+        try:
+            self.update_idletasks()
+            h = self.vsplit.winfo_height()
+            if panel.expanded:
+                want = self._panel_h or int(self.settings.get('split_y') or 280)
+                self.vsplit.sash_place(0, 1, max(260, h - want))
+            else:
+                self._panel_h = h - self.vsplit.sash_coord(0)[1]
+                self.vsplit.sash_place(0, 1, h - 58)
+        except tk.TclError:
+            pass
+
+    # -- speed limits ------------------------------------------------------------------------
+    def apply_limits(self):
+        core.UP_LIMIT.set_rate(int(self.settings.get('up_limit_kb') or 0) * 1024)
+        core.DOWN_LIMIT.set_rate(int(self.settings.get('down_limit_kb') or 0) * 1024)
+
+    def limits_text(self) -> str:
+        up, down = int(self.settings.get('up_limit_kb') or 0), int(self.settings.get('down_limit_kb') or 0)
+        bits = ([f'↑ max {fmt_speed(up * 1024)}'] if up else []) + ([f'↓ max {fmt_speed(down * 1024)}'] if down else [])
+        return '  '.join(bits)
+
+    # -- SSH keys / server identity ------------------------------------------------------------
+    def browse_key(self):
+        from tkinter import filedialog
+        start = os.path.join(str(Path.home()), '.ssh')
+        path = filedialog.askopenfilename(parent=self, title='Your private SSH key (not the .pub file)',
+                                          initialdir=start if os.path.isdir(start) else str(Path.home()),
+                                          filetypes=[('Private keys', 'id_* *.pem *.key'), ('All files', '*.*')])
+        if path:
+            if path.endswith('.pub'):
+                path = path[:-4]
+            self.v_key.set(path)
+
+    def _trust_prompt(self, te: 'core.TrustError', retry: Callable):
+        """First visit (or a changed key): show the server's fingerprint and let the user decide."""
+        sess = self.sess
+        sess.connecting = False
+        self.card.connect_btn.configure(state='normal', text='Connect')
+        self._set_status('off', 'Not connected')
+        what = 'SSH host key' if te.kind == 'sftp' else 'TLS certificate'
+        details = [f'Server:  {te.host}:{te.port}', f'{what}:  {te.key_type}'.rstrip(': '),
+                   f'Fingerprint:  {te.fingerprint}']
+        if te.detail:
+            details.append(te.detail)
+        if te.changed:
+            details.append(f'Previously:  {te.old}')
+            self.transfers.log(f'WARNING: {what} of {te.host}:{te.port} changed. Was {te.old}, now {te.fingerprint}')
+            ok = self.choose(f'The {what} has CHANGED',
+                             f'This is not the {what} {te.host} showed you before. It can mean someone is '
+                             f'intercepting your connection (and your password). It can also be harmless: '
+                             f'the host moved or reinstalled your server. If you did not expect a change, ask your '
+                             f'host before going on.',
+                             [('Cancel', False, 'plain'), ('Trust the new one', True, 'danger')],
+                             details=details, icon='danger', width=560)
+        else:
+            self.transfers.log(f'New server identity for {te.host}:{te.port}: {te.fingerprint}')
+            ok = self.choose('Trust this server?',
+                             f'First time connecting to {te.host}. MadDrop remembers its {what} and will warn you '
+                             f'if it ever changes - that is how you know nobody is listening in. Your host can '
+                             f'confirm the fingerprint if you want to be sure.',
+                             [('Cancel', False, 'plain'), ('Trust and connect', True, 'accent')],
+                             details=details, icon='warn', width=560)
+        if not ok:
+            self.card.set_message('Not connected: server identity was not confirmed.', 'error')
+            return
+        core.TRUST.accept(te.kind, te.host, te.port, te.fingerprint, te.key_type)
+        self.transfers.log(f'Trusted {te.host}:{te.port} ({te.fingerprint}).')
+        retry()
+
+    # -- right-click menus -------------------------------------------------------------------
+    def _menu(self, parent=None) -> tk.Menu:
+        dark = self.mode == 'dark'
+        return tk.Menu(parent or self, tearoff=0, bg='#1a1f1c' if dark else '#ffffff',
+                       fg='#e7ece8' if dark else '#16201a', activebackground='#a3e635', activeforeground='#0b0f0a',
+                       disabledforeground='#5d6a62' if dark else '#a8b2ab', bd=1, relief='flat', font=self.tk_font)
+
+    def _context_menu(self, name, pane, event):
+        self.active_pane = name
+        if event is not None:
+            row = pane.tree.identify_row(event.y)
+            if row and row != '..':
+                if row not in pane.tree.selection():
+                    pane.tree.selection_set(row)
+            elif not row:
+                pane.tree.selection_set(())
+            x, y = event.x_root, event.y_root
+        else:
+            sel = pane.tree.selection()
+            bbox = pane.tree.bbox(sel[0]) if sel else None
+            x = pane.tree.winfo_rootx() + (bbox[0] + 40 if bbox else 40)
+            y = pane.tree.winfo_rooty() + (bbox[1] + bbox[3] if bbox else 40)
+        pane.tree.focus_set()
+        m = self._menu()
+        if name == 'local':
+            self._local_menu(m, self.local_selected_paths())
+        else:
+            self._remote_menu(m, [e.name for e in self.selected_remote()])
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+        return 'break'
+
+    def _other_tabs(self):
+        return [t for t in self.sessions if t is not self.cur and t.connected]
+
+    def _local_menu(self, m: tk.Menu, sel: List[str]):
+        on = 'normal' if self.connected else 'disabled'
+        one = sel[0] if len(sel) == 1 else None
+        if sel:
+            m.add_command(label='  Upload to server', accelerator='Ctrl+U', state=on,
+                          command=lambda: self.start_upload(sel, self.remote_path))
+            others = self._other_tabs()
+            if others:
+                sub = self._menu(m)
+                for t in others:
+                    sub.add_command(label=f'  {t.title}  ({elide(t.remote_path, 40)})',
+                                    command=lambda t=t: self._upload_to_tab(sel, t))
+                m.add_cascade(label='  Upload to another tab', menu=sub)
+            if one and os.path.isdir(one):
+                m.add_command(label='  Deploy as mod (back up the old one)…', state=on,
+                              command=lambda: self.deploy_mod(one))
+            m.add_separator()
+            if one and os.path.isfile(one):
+                m.add_command(label='  Open', command=lambda: self._local_open_file(one, 'windows'))
+                m.add_command(label='  Edit', command=lambda: self._local_open_file(one, self.settings.get('editor', '')))
+                m.add_command(label='  Open with…', command=lambda: self._safe(mt.open_with_dialog, one))
+            elif one:
+                m.add_command(label='  Open folder', command=lambda: self.local_go(one))
+            m.add_command(label='  Show in Explorer', command=lambda: self._safe(mt.show_in_folder, sel[0]))
+            m.add_separator()
+            m.add_command(label='  Rename…', accelerator='F2', state='normal' if one else 'disabled',
+                          command=lambda: self.local_rename(one))
+            m.add_command(label='  Delete (to Recycle Bin)…', accelerator='Del', command=lambda: self.local_delete(sel))
+            m.add_command(label='  Copy path', command=lambda: self._copy_text('\n'.join(sel)))
+            m.add_separator()
+        m.add_command(label='  New folder…', command=self.local_newfolder,
+                      state='normal' if self.local_path else 'disabled')
+        m.add_command(label='  Refresh', accelerator='F5', command=self.local_refresh)
+        folder = one if one and os.path.isdir(one) else self.local_path
+        m.add_command(label='  Sync this folder with the server…', state=on if folder else 'disabled',
+                      command=lambda: self.sync_folder(local=folder))
+
+    def _remote_menu(self, m: tk.Menu, names: List[str]):
+        ents = [self.remote_entries[n] for n in names if n in self.remote_entries]
+        one = ents[0] if len(ents) == 1 else None
+        paths = [core.rjoin(self.remote_path, e.name) for e in ents]
+        if not self.connected:
+            m.add_command(label='  Connect…', command=self.show_card)
+            return
+        if ents:
+            m.add_command(label='  Download to PC', accelerator='Ctrl+D', command=self.download_selected)
+            m.add_command(label='  Download to…', command=lambda: self._download_to(names))
+            others = self._other_tabs()
+            if others:
+                sub = self._menu(m)
+                for t in others:
+                    sub.add_command(label=f'  {t.title}  ({elide(t.remote_path, 40)})',
+                                    command=lambda t=t: self.copy_between_tabs(self._remote_items(names), self.sess, t))
+                m.add_cascade(label='  Copy to another server tab', menu=sub)
+            m.add_separator()
+            if one and not one.is_dir:
+                m.add_command(label='  Edit in place', accelerator='Enter', command=lambda: self.edit_selected(one.name))
+                m.add_command(label='  Open with…',
+                              command=lambda: self.edit_remote_path(paths[0], opener=mt.open_with_dialog))
+                m.add_command(label='  Preview', accelerator='Space', command=self.preview_selected)
+            elif one:
+                m.add_command(label='  Open', command=lambda: self.remote_go(paths[0]))
+            m.add_separator()
+            m.add_command(label='  Rename…', accelerator='F2', state='normal' if one else 'disabled',
+                          command=self.rename_selected)
+            m.add_command(label='  Delete…', accelerator='Del', command=self.delete_selected)
+            m.add_command(label='  Permissions (chmod)…', command=lambda: self.permissions_dialog(ents))
+            m.add_command(label='  Copy path', command=lambda: self._copy_text('\n'.join(paths)))
+            m.add_separator()
+        m.add_command(label='  New folder…', accelerator='Ctrl+N', command=self.remote_newfolder)
+        m.add_command(label='  Refresh', accelerator='F5', command=self.remote_refresh)
+        folder = paths[0] if one and one.is_dir else self.remote_path
+        local_guess = os.path.join(self.local_path, posixpath.basename(folder)) if one and one.is_dir else None
+        m.add_command(label='  Sync this folder with the PC…',
+                      command=lambda: self.sync_folder(local=local_guess if local_guess and os.path.isdir(local_guess)
+                                                       else None, remote=folder))
+
+    def _safe(self, fn, *a):
+        try:
+            fn(*a)
+        except Exception as e:
+            self.toast('Could not do that', str(e), 'error')
+
+    def _copy_text(self, text: str):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.toast('Copied', elide(text.replace('\n', '  ·  '), 70), 'info')
+
+    def _local_open_file(self, path: str, editor: str):
+        self._safe(mt.default_opener, path, editor)
+
+    def _upload_to_tab(self, paths, tab):
+        with self.using(tab):
+            self.start_upload(paths, tab.remote_path)
+        self.select_session(tab)
+
+    def _download_to(self, names):
+        from tkinter import filedialog
+        folder = filedialog.askdirectory(parent=self, title='Download to which folder?',
+                                         initialdir=self.local_path or str(Path.home()))
+        if folder:
+            self.start_download(self._remote_items(names), folder)
+
+    def sync_folder(self, local: Optional[str] = None, remote: Optional[str] = None):
+        if not self._need_connection():
+            return
+        d = SyncDialog(self)
+        if local:
+            d.v_local.set(local)
+        if remote:
+            d.v_remote.set(remote)
+        return d
+
+    # -- local file actions --------------------------------------------------------------------
+    def local_rename(self, path: Optional[str]):
+        if not path:
+            return
+        old = os.path.basename(path.rstrip('\\/'))
+        new = self.prompt('Rename', f'New name for “{old}”:', old, 'Rename')
+        if not new or new.strip() == old:
+            return
+        target = os.path.join(os.path.dirname(path.rstrip('\\/')), new.strip())
+        if os.path.exists(target):
+            self.toast('Name taken', f'“{new.strip()}” already exists here.', 'error')
+            return
+        try:
+            os.rename(path, target)
+        except OSError as e:
+            self.toast('Could not rename', str(e), 'error')
+            return
+        self.local_refresh()
+
+    def local_delete(self, paths: List[str]):
+        if not paths:
+            return
+        names = [('[folder] ' if os.path.isdir(p) else '') + os.path.basename(p.rstrip('\\/')) for p in paths]
+        bin_ = sys.platform == 'win32'
+        ans = self.choose('Delete from this PC?',
+                          ('These go to the Recycle Bin - you can restore them from there.' if bin_ else
+                           'These will be deleted from this computer permanently.'),
+                          [('Cancel', False, 'plain'),
+                           (f"Delete {len(paths)} item{'s' if len(paths) != 1 else ''}", True, 'danger')],
+                          details=names[:30], icon='danger')
+        if not ans:
+            return
+        try:
+            mt.recycle(paths)
+        except OSError as e:
+            self.toast('Could not delete', str(e), 'error')
+        self.local_refresh()
+
+    # -- permissions -------------------------------------------------------------------------
+    def permissions_dialog(self, ents):
+        if not ents or not self._need_connection():
+            return
+        first = ents[0]
+        start = first.mode if first.mode is not None else (0o755 if first.is_dir else 0o644)
+        d = Dialog(self, 'Permissions', 470)
+        body = ctk.CTkFrame(d, fg_color='transparent')
+        body.pack(fill='both', expand=True, padx=22, pady=(20, 8))
+        title = first.name if len(ents) == 1 else f'{len(ents)} items'
+        ctk.CTkLabel(body, text='Permissions', font=self.f_title, text_color=th.TEXT, anchor='w').pack(fill='x')
+        ctk.CTkLabel(body, text=f'{title}' + ('' if first.mode is not None or len(ents) > 1 else
+                                              '  (the server did not report the current value)'),
+                     font=self.f_small, text_color=th.MUTED, anchor='w').pack(fill='x', pady=(2, 10))
+        grid = ctk.CTkFrame(body, fg_color=th.PANEL2, corner_radius=10)
+        grid.pack(fill='x')
+        bits = {}
+        for c, head in enumerate(('', 'Read', 'Write', 'Execute')):
+            ctk.CTkLabel(grid, text=head, font=self.f_tiny, text_color=th.MUTED).grid(row=0, column=c, padx=12,
+                                                                                       pady=(8, 2))
+        v_oct = tk.StringVar(value=f'{start & 0o777:03o}')
+        busy = [False]
+
+        def from_boxes():
+            if busy[0]:
+                return
+            m = sum(b for b, v in bits.items() if v.get())
+            busy[0] = True
+            v_oct.set(f'{m:03o}')
+            busy[0] = False
+
+        def from_octal(*_):
+            if busy[0]:
+                return
+            try:
+                m = int(v_oct.get().strip() or '0', 8)
+            except ValueError:
+                return
+            busy[0] = True
+            for b, v in bits.items():
+                v.set(bool(m & b))
+            busy[0] = False
+        for r, who in enumerate(('Owner', 'Group', 'Everyone'), start=1):
+            ctk.CTkLabel(grid, text=who, font=self.f_base, text_color=th.TEXT, anchor='w', width=80).grid(
+                row=r, column=0, padx=12, pady=4, sticky='w')
+            for c in range(3):
+                b = 1 << (8 - ((r - 1) * 3 + c))
+                v = tk.BooleanVar(value=bool(start & b))
+                bits[b] = v
+                ctk.CTkCheckBox(grid, text='', variable=v, width=24, checkbox_width=20, checkbox_height=20,
+                                fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER, checkmark_color=th.ACCENT_TEXT,
+                                command=from_boxes).grid(row=r, column=c + 1, pady=4)
+        ctk.CTkFrame(grid, fg_color='transparent', height=6).grid(row=4, column=0)
+        row = ctk.CTkFrame(body, fg_color='transparent')
+        row.pack(fill='x', pady=(12, 0))
+        ctk.CTkLabel(row, text='Number', font=self.f_base, text_color=th.TEXT).pack(side='left')
+        ctk.CTkEntry(row, textvariable=v_oct, width=70, height=32, corner_radius=8, font=self.f_mono,
+                     fg_color=th.PANEL2, border_color=th.BORDER).pack(side='left', padx=(8, 0))
+        ctk.CTkLabel(row, text='755 = folders & scripts,  644 = normal files', font=self.f_small,
+                     text_color=th.MUTED).pack(side='left', padx=(12, 0))
+        v_oct.trace_add('write', from_octal)
+        v_rec = tk.BooleanVar(value=False)
+        if any(e.is_dir for e in ents):
+            ctk.CTkCheckBox(body, text='Also everything inside the folder(s)  (folders get execute too)',
+                            variable=v_rec, font=self.f_small, fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER,
+                            text_color=th.TEXT, checkmark_color=th.ACCENT_TEXT, checkbox_width=18,
+                            checkbox_height=18).pack(anchor='w', pady=(12, 0))
+        btns = ctk.CTkFrame(d, fg_color='transparent')
+        btns.pack(fill='x', padx=22, pady=(12, 20))
+        result = {}
+
+        def ok():
+            try:
+                result['mode'] = int(v_oct.get().strip(), 8) & 0o7777
+            except ValueError:
+                self.toast('Permissions', 'Use three digits from 0 to 7, like 755.', 'error')
+                return
+            result['rec'] = bool(v_rec.get())
+            d.destroy()
+        ctk.CTkButton(btns, text='Apply', height=36, corner_radius=10, font=self.f_bold, fg_color=th.ACCENT,
+                      hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT, command=ok).pack(side='right')
+        ctk.CTkButton(btns, text='Cancel', height=36, corner_radius=10, font=self.f_bold, fg_color=th.PANEL3,
+                      hover_color=th.BORDER, text_color=th.TEXT, command=d.destroy).pack(side='right', padx=(0, 8))
+        d.run()
+        if 'mode' not in result:
+            return
+        mode, rec = result['mode'], result['rec']
+        here = self.remote_path
+        targets = [(core.rjoin(here, e.name), e.is_dir) for e in ents]
+        self.cancel_event.clear()
+
+        def fn(r):
+            n = 0
+            stack = list(targets)
+            while stack:
+                if self.cancel_event.is_set():
+                    raise core.CancelledError()
+                path, is_dir = stack.pop()
+                m = mode | (0o111 & ((mode & 0o444) >> 2)) if (is_dir and rec) else mode
+                r.chmod(path, m)
+                n += 1
+                if is_dir and rec:
+                    for e in r.listdir(path):
+                        stack.append((core.rjoin(path, e.name), e.is_dir))
+            return (n, r.listdir(here))
+        self._browser_op(fn, lambda res: (self.transfers.log(f'Permissions set to {mode:03o} on {res[0]} item(s).'),
+                                          self.toast('Permissions changed', f'{mode:03o} on {res[0]} item(s)',
+                                                     'success'),
+                                          self._show_remote(here, res[1])), what='Change permissions')
+
+    # -- 7 Days to Die: deploy a mod with a backup -------------------------------------------
+    def deploy_mod(self, path: str):
+        """Upload a mod folder; if the server already has one with that name, first MOVE the old one
+        into MadDrop_Backups/<name>_<date> next to the current folder (instant, nothing deleted)."""
+        if not self._need_connection():
+            return
+        name = os.path.basename(path.rstrip('\\/'))
+        here = self.remote_path
+        ent = self.remote_entries.get(name)
+        if ent is None:
+            self.start_upload([path], here)
+            return
+        parent = posixpath.dirname(here.rstrip('/')) or '/'
+        backup_root = core.rjoin(parent, 'MadDrop_Backups')
+        stamp = time.strftime('%Y-%m-%d_%H%M%S')
+        backup = core.rjoin(backup_root, f'{name}_{stamp}')
+        if not self.choose('Deploy mod',
+                           f'“{name}” is already on the server. MadDrop moves the current one to\n{backup}\n'
+                           f'(outside the Mods folder, so the game will not load it twice), then uploads your '
+                           f'folder fresh. To roll back, move it back.',
+                           [('Cancel', False, 'plain'), ('Back up and deploy', True, 'accent')], icon='warn',
+                           width=560):
+            return
+        src = core.rjoin(here, name)
+
+        def fn(r):
+            r.makedirs(backup_root)
+            r.rename(src, backup)
+            return r.listdir(here)
+
+        def done(ents):
+            self.transfers.log(f'Backed up {src} -> {backup}')
+            self._show_remote(here, ents)
+            self.start_upload([path], here)
+        self._browser_op(fn, done, what='Back up the old mod')
+
+    # -- updates -------------------------------------------------------------------------------
+    def check_updates(self, manual: bool = False):
+        if getattr(self, '_upd_busy', False):
+            return
+        self._upd_busy = True
+        if manual:
+            self.toast('Checking for updates…', f'github.com/{mad_update.REPO}', 'info')
+
+        def work():
+            try:
+                info = mad_update.latest()
+                err = None
+            except Exception as e:
+                info, err = None, e
+            self.post(lambda: self._updates_checked(info, err, manual))
+        self.spawn(work).start()
+
+    def _updates_checked(self, info, err, manual):
+        self._upd_busy = False
+        if err is not None:
+            if manual:
+                self.toast('Could not check for updates', mad_update.describe_error(err), 'error')
+            return
+        if not info or not mad_update.is_newer(info['version'], core.APP_VERSION):
+            if manual:
+                self.toast('You are up to date', f'{th.APP_TITLE} {core.APP_VERSION} is the newest version.', 'success')
+            return
+        if not manual and info['version'] == self.settings.get('skip_version'):
+            return
+        notes = [ln for ln in (info.get('notes') or '').splitlines() if ln.strip()][:14]
+        can_install = mad_update.can_self_update() and info.get('url')
+        ans = self.choose(f'{th.APP_TITLE} {info["version"]} is available',
+                          f'You have {core.APP_VERSION}. ' + ('Update now? MadDrop downloads it, restarts, and keeps '
+                                                              'your sites, passwords and settings.' if can_install else
+                                                              'Open the download page?'),
+                          [('Later', None, 'plain'), ('Skip this version', 'skip', 'plain'),
+                           ('Update now' if can_install else 'Open page', 'go', 'accent')],
+                          details=notes or None, icon='', width=560)
+        if ans == 'skip':
+            self.settings['skip_version'] = info['version']
+            self._save_settings()
+        elif ans == 'go':
+            if can_install:
+                self._download_update(info)
+            else:
+                import webbrowser
+                webbrowser.open(info.get('page') or f'https://github.com/{mad_update.REPO}/releases')
+
+    def _download_update(self, info):
+        if any(t.job and t.job.is_alive() for t in self.sessions):
+            self.toast('Transfer running', 'Update after the transfer finishes.', 'info')
+            return
+        self.cur.transfers.log(f'Downloading MadDrop {info["version"]} …')
+        self.toast('Downloading the update…', 'MadDrop restarts by itself when it is ready.', 'info')
+        last = [0.0]
+
+        def prog(done, total):
+            now = time.time()
+            if now - last[0] > 0.5 or done == total:
+                last[0] = now
+                pct = f' ({done * 100 // total}%)' if total else ''
+                self.post(lambda: self.status_lbl.configure(text=f'Updating… {core.human_size(done)}{pct}'))
+
+        def work():
+            try:
+                folder = mad_update.download_and_unpack(info, prog)
+            except Exception as e:
+                msg = mad_update.describe_error(e)
+                self.post(lambda: (self.toast('Update failed', msg, 'error'), self._refresh_header()))
+                return
+            self.post(lambda: self._install_update(folder))
+        self.spawn(work).start()
+
+    def _install_update(self, folder):
+        for t in self.sessions:
+            if t.edit:
+                try:
+                    t.edit.stop_all()
+                except Exception:
+                    pass
+        try:
+            mad_update.install_and_restart(folder)
+        except Exception as e:
+            self.toast('Update failed', mad_update.describe_error(e), 'error')
+            return
+        self.destroy()
+
 
 def site_label(job: dict) -> str:
     s = job.get('site', {})
@@ -2720,10 +3476,47 @@ for _n in SESSION_ATTRS:
     setattr(App, _n, _S(_n))
 
 
+ADOPTED = ''
+
+
+def _adopt_old_data():
+    """First start of MadDrop next to no saved sites: look for a ModDrop profiles file nearby
+    (the folder above, Downloads, Desktop, Documents - and one folder down in each) and copy it in."""
+    global ADOPTED
+    home = core.app_dir()
+    want = home / core.PROFILE_FILE_NAME
+    if want.exists():
+        return
+    bases = [home.parent, Path.home() / 'Downloads', Path.home() / 'Desktop', Path.home() / 'Documents']
+    cands = []
+    for b in bases:
+        try:
+            cands.append(b / core.PROFILE_FILE_NAME)
+            cands += sorted(b.glob('*/' + core.PROFILE_FILE_NAME))
+        except OSError:
+            continue
+    found = [c for c in cands if c.is_file() and c.parent != home]
+    if not found:
+        return
+    src = max(found, key=lambda c: c.stat().st_mtime)
+    import shutil
+    try:
+        for name in (core.PROFILE_FILE_NAME, mt.QUEUE_FILE_NAME, core.KNOWN_HOSTS_FILE_NAME):
+            if (src.parent / name).is_file() and not (home / name).exists():
+                shutil.copy2(src.parent / name, home / name)
+        ADOPTED = str(src.parent)
+    except OSError:
+        pass
+
+
 def main():
     try:
+        _adopt_old_data()
+    except Exception:
+        traceback.print_exc()
+    try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('ModDrop.ModUploader')
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('MadDrop.MadDrop')
     except Exception:
         pass
     try:

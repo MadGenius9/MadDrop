@@ -1,4 +1,4 @@
-"""ModDrop - helpers that sit next to the transfer engine:
+"""MadDrop - helpers that sit next to the transfer engine:
 
 * JobStore    - the transfer queue kept on disk so unfinished transfers resume after a restart
 * run_job     - run one stored job again (finished files are skipped, half-done ones continue)
@@ -117,14 +117,93 @@ def run_job(job: dict, make_remote: Callable[[], core.Remote], reporter: Optiona
 
 
 # ------------------------------------------------------------------------------ edit in place
-def default_opener(path: str):
-    """Open a file in whatever the user's PC uses for it."""
+TEXT_EXTS = {'.xml', '.txt', '.cfg', '.conf', '.config', '.json', '.ini', '.log', '.lua', '.cs', '.js', '.ts',
+             '.py', '.yml', '.yaml', '.toml', '.properties', '.sh', '.bat', '.cmd', '.ps1', '.md', '.csv',
+             '.html', '.htm', '.css', '.php', '.sql', '.env', '.nfo', '.sii', '.cfg.bak', '.xsd', '.xsl'}
+
+
+def looks_like_text(path: str) -> bool:
+    """Known text extension, or the first 8 KB has no NUL bytes and decodes as UTF-8/Latin-1."""
+    if os.path.splitext(path)[1].lower() in TEXT_EXTS:
+        return True
+    try:
+        with open(path, 'rb') as fh:
+            head = fh.read(8192)
+    except OSError:
+        return False
+    if b'\x00' in head:
+        return False
+    try:
+        head.decode('utf-8')
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def find_editor() -> Optional[str]:
+    """Best installed text editor on Windows: Notepad++, then VS Code, then Notepad."""
+    if sys.platform != 'win32':
+        return None
+    pf = [os.environ.get(k, '') for k in ('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432')]
+    local = os.environ.get('LOCALAPPDATA', '')
+    cands = [os.path.join(p, 'Notepad++', 'notepad++.exe') for p in pf if p]
+    cands += [os.path.join(local, 'Programs', 'Microsoft VS Code', 'Code.exe')] if local else []
+    cands += [os.path.join(p, 'Microsoft VS Code', 'Code.exe') for p in pf if p]
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return 'notepad.exe'
+
+
+def open_with_dialog(path: str):
+    """Windows' own 'How do you want to open this file?' picker."""
     if sys.platform == 'win32':
-        os.startfile(path)
-    elif sys.platform == 'darwin':
-        subprocess.Popen(['open', path])
+        subprocess.Popen(['rundll32.exe', 'shell32.dll,OpenAs_RunDLL', path])
     else:
-        subprocess.Popen(['xdg-open', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        default_opener(path)
+
+
+def show_in_folder(path: str):
+    if sys.platform == 'win32':
+        subprocess.Popen(['explorer.exe', '/select,', os.path.normpath(path)])
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', '-R', path])
+    else:
+        subprocess.Popen(['xdg-open', os.path.dirname(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def default_opener(path: str, editor: str = ''):
+    """Open a file for editing.
+    editor = ''        -> text files go to the best editor (Notepad++ / VS Code / Notepad), everything
+                          else to the program Windows uses for it
+    editor = 'windows' -> always the Windows default program
+    editor = <exe>     -> always that program
+    If Windows has no program for the file type ('The system cannot find the file specified'),
+    text files fall back to Notepad and other files get the 'Open with' picker."""
+    if sys.platform != 'win32':
+        if editor and editor not in ('windows',) and os.path.exists(editor):
+            subprocess.Popen([editor, path])
+        elif sys.platform == 'darwin':
+            subprocess.Popen(['open', path])
+        else:
+            subprocess.Popen(['xdg-open', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if editor and editor != 'windows':
+        if os.path.isfile(editor) or os.path.basename(editor).lower() == 'notepad.exe':
+            subprocess.Popen([editor, path])
+            return
+    text = looks_like_text(path)
+    if text and editor != 'windows':
+        subprocess.Popen([find_editor(), path])
+        return
+    try:
+        os.startfile(path)
+    except OSError:
+        # no program is associated with this file type
+        if text:
+            subprocess.Popen(['notepad.exe', path])
+        else:
+            open_with_dialog(path)
 
 
 @dataclass
@@ -156,7 +235,7 @@ class EditManager:
         self.interval = interval
         self.settle = settle
         self.site = site
-        self.temp_root = temp_root or os.path.join(tempfile.gettempdir(), 'ModDrop_edit')
+        self.temp_root = temp_root or os.path.join(tempfile.gettempdir(), 'MadDrop_edit')
         self.sessions = {}
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -167,15 +246,17 @@ class EditManager:
         with self.lock:
             return len(self.sessions)
 
-    def start(self, remote_path: str, open_now: bool = True) -> EditSession:
-        """Download (synchronously) and open. Raises on download errors."""
+    def start(self, remote_path: str, open_now: bool = True,
+              opener: Optional[Callable[[str], None]] = None) -> EditSession:
+        """Download (synchronously) and open. Raises on download errors. `opener` overrides the
+        manager's one for this open (used by 'Open with...')."""
         remote_path = core.norm_remote(remote_path)
         key = hashlib.sha1((self.site + '|' + remote_path).encode('utf-8')).hexdigest()[:10]
         with self.lock:
             existing = self.sessions.get(key)
         if existing:
             if open_now:
-                self._open(existing)
+                self._open(existing, opener)
             return existing
         folder = os.path.join(self.temp_root, key)
         os.makedirs(folder, exist_ok=True)
@@ -199,7 +280,7 @@ class EditManager:
         self._ensure_thread()
         self.notify('opened', s, f'Editing {posixpath.basename(remote_path)} - saves go back to the server automatically.')
         if open_now:
-            self._open(s)
+            self._open(s, opener)
         return s
 
     def stop(self, key: str, delete_local: bool = True):
@@ -232,9 +313,9 @@ class EditManager:
         except OSError:
             return 0, -1
 
-    def _open(self, s: EditSession):
+    def _open(self, s: EditSession, opener: Optional[Callable[[str], None]] = None):
         try:
-            self.opener(s.local)
+            (opener or self.opener)(s.local)
         except Exception as e:
             self.notify('error', s, f'Could not open the editor: {e}')
 
@@ -489,3 +570,30 @@ def highlight(text: str, syntax: str, limit: int = 200000) -> List[Tuple[str, in
                 taken.append((s, e))
                 out.append((tag, s, e))
     return out
+
+
+def recycle(paths: List[str]):
+    """Send files/folders to the Windows Recycle Bin (restorable). Elsewhere: delete them."""
+    paths = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+    if not paths:
+        return
+    if sys.platform != 'win32':
+        for p in paths:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [('hwnd', wintypes.HWND), ('wFunc', wintypes.UINT), ('pFrom', wintypes.LPCWSTR),
+                    ('pTo', wintypes.LPCWSTR), ('fFlags', ctypes.c_uint16), ('fAnyOperationsAborted', wintypes.BOOL),
+                    ('hNameMappings', ctypes.c_void_p), ('lpszProgressTitle', wintypes.LPCWSTR)]
+    fo_delete, fof_allowundo, fof_noconfirmation, fof_silent, fof_noerrorui = 3, 0x40, 0x10, 0x4, 0x400
+    op = SHFILEOPSTRUCTW(None, fo_delete, '\0'.join(paths) + '\0', None,
+                         fof_allowundo | fof_noconfirmation | fof_silent | fof_noerrorui, False, None, None)
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc or op.fAnyOperationsAborted:
+        raise OSError(f'Windows could not move it to the Recycle Bin (code {rc}). Is a file still open somewhere?')

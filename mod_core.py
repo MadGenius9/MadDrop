@@ -1,7 +1,10 @@
 """
-ModDrop core - everything except the window.
+MadDrop core - everything except the window.
 
 * FTP, FTPS (explicit TLS) and SFTP remotes (ftplib / paramiko)
+* Server identity checks: SFTP host keys and FTPS certificates are remembered on first use
+  and a change is reported loudly (TrustError)
+* Speed limits, pause/resume, parallel big-file downloads
 * Transfer engine: recursive upload, sync (skip unchanged), delete-extra,
   cancel, retry, download/delete helpers
 * ModInfo.xml check for 7 Days to Die mods
@@ -11,7 +14,9 @@ No GUI code lives here, so it can be tested headlessly (see tests/).
 """
 from __future__ import annotations
 
+import base64
 import calendar
+import hashlib
 import collections
 import ftplib
 import json
@@ -35,8 +40,8 @@ try:
 except Exception:
     paramiko = None
 
-APP_NAME = 'ModDrop'
-APP_VERSION = '3.0'
+APP_NAME = 'MadDrop'
+APP_VERSION = '3.1'
 DEFAULT_PORTS = {'SFTP': 22, 'FTP': 21, 'FTPS': 21}
 PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
@@ -45,7 +50,14 @@ IGNORED_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store'}
 JUNK_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store', '.git', '.svn', '__pycache__',
               '.vs'}
 DEFAULT_WORKERS = 3
-MAX_WORKERS = 6
+MAX_WORKERS = 10
+# SFTP flow control: a bigger window keeps more data in flight on long-distance links
+SFTP_WINDOW = 1 << 25
+SFTP_MAX_PACKET = 32768
+# parallel ranges for one big download when other connections are idle
+SEGMENT_MIN = 32 * 1024 * 1024
+SEGMENTS_MAX = 4
+KNOWN_HOSTS_FILE_NAME = 'maddrop_known_hosts.json'
 MTIME_TOLERANCE = 2
 
 
@@ -58,6 +70,181 @@ class FriendlyError(Exception):
     """An error whose text is already written for a non-programmer."""
 
 
+class TrustError(Exception):
+    """The server's identity (SFTP host key / FTPS certificate) is new or has CHANGED.
+    The window asks the user, calls TRUST.accept(...) and connects again."""
+
+    def __init__(self, kind: str, host: str, port: int, fingerprint: str, key_type: str = '',
+                 old: Optional[str] = None, detail: str = ''):
+        self.kind, self.host, self.port = kind, host, int(port)
+        self.fingerprint, self.key_type, self.old, self.detail = fingerprint, key_type, old, detail
+        self.changed = old is not None
+        what = 'host key' if kind == 'sftp' else 'certificate'
+        if self.changed:
+            msg = (f'WARNING: the {what} of {host}:{port} has CHANGED since you last connected. This can mean '
+                   f'someone is intercepting the connection - or that the host reinstalled the server. '
+                   f'Connect from the Connect window to review it.')
+        else:
+            msg = (f'MadDrop has not seen this server\'s {what} before. Connect to {host}:{port} from the '
+                   f'Connect window once to check and trust it.')
+        super().__init__(msg)
+
+
+class TrustStore:
+    """Remembered server identities (like ssh's known_hosts), saved next to the app as JSON:
+    {"sftp|host|port": {"fp": "SHA256:...", "type": "ssh-ed25519", "added": 1731700000}, ...}"""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = path
+        self._data = None
+        self._lock = threading.Lock()
+
+    def _file(self) -> Path:
+        return Path(self.path) if self.path else app_dir() / KNOWN_HOSTS_FILE_NAME
+
+    def _load(self) -> dict:
+        if self._data is None:
+            try:
+                with open(self._file(), encoding='utf-8') as fh:
+                    self._data = json.load(fh)
+                if not isinstance(self._data, dict):
+                    self._data = {}
+            except (OSError, ValueError):
+                self._data = {}
+        return self._data
+
+    @staticmethod
+    def _key(kind: str, host: str, port: int) -> str:
+        return f'{kind}|{host.strip().lower()}|{int(port)}'
+
+    def get(self, kind: str, host: str, port: int) -> Optional[dict]:
+        with self._lock:
+            return self._load().get(self._key(kind, host, port))
+
+    def accept(self, kind: str, host: str, port: int, fingerprint: str, key_type: str = ''):
+        with self._lock:
+            d = self._load()
+            d[self._key(kind, host, port)] = {'fp': fingerprint, 'type': key_type, 'added': int(time.time())}
+            try:
+                f = self._file()
+                tmp = str(f) + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as fh:
+                    json.dump(d, fh, indent=1, sort_keys=True)
+                os.replace(tmp, f)
+            except OSError:
+                pass
+
+    def forget(self, kind: str, host: str, port: int):
+        with self._lock:
+            self._load().pop(self._key(kind, host, port), None)
+
+    def check(self, kind: str, host: str, port: int, fingerprint: str, key_type: str = '', detail: str = ''):
+        known = self.get(kind, host, port)
+        if known is None:
+            raise TrustError(kind, host, port, fingerprint, key_type, None, detail)
+        if known.get('fp') != fingerprint:
+            raise TrustError(kind, host, port, fingerprint, key_type, known.get('fp', '?'), detail)
+
+
+TRUST = TrustStore()
+
+
+def ssh_fingerprint(key) -> str:
+    """OpenSSH style: SHA256:base64 (what `ssh-keygen -lf` prints)."""
+    return 'SHA256:' + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
+
+
+def cert_fingerprint(der: bytes) -> str:
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ':'.join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+def cert_details(der: bytes) -> str:
+    """'issued to X by Y, valid until 2027-01-01' - best effort."""
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        c = x509.load_der_x509_certificate(der)
+
+        def cn(name):
+            v = name.get_attributes_for_oid(NameOID.COMMON_NAME)
+            return v[0].value if v else name.rfc4514_string()
+        until = getattr(c, 'not_valid_after_utc', None) or c.not_valid_after
+        self_signed = c.issuer == c.subject
+        return (f'Issued to {cn(c.subject)} by {cn(c.issuer)}' + (' (self-signed)' if self_signed else '')
+                + f', valid until {until:%Y-%m-%d}')
+    except Exception:
+        return ''
+
+
+# ----------------------------------------------------------------- speed limit + pause
+class Throttle:
+    """A shared speed limit (token bucket). rate = bytes per second, 0 = unlimited."""
+
+    def __init__(self):
+        self.rate = 0
+        self._lock = threading.Lock()
+        self._allow = 0.0
+        self._t = time.monotonic()
+
+    def set_rate(self, bytes_per_second: int):
+        with self._lock:
+            self.rate = max(0, int(bytes_per_second or 0))
+            self._allow = 0.0
+            self._t = time.monotonic()
+
+    def take(self, n: int, cancel=None):
+        if self.rate <= 0 or n <= 0:
+            return
+        while True:
+            with self._lock:
+                rate = self.rate
+                if rate <= 0:
+                    return
+                now = time.monotonic()
+                self._allow = min(float(rate), self._allow + (now - self._t) * rate)
+                self._t = now
+                if self._allow >= n or self._allow >= rate:
+                    self._allow -= n
+                    return
+                need = (min(n, rate) - self._allow) / rate
+            time.sleep(min(0.25, max(0.005, need)))
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+
+
+UP_LIMIT = Throttle()
+DOWN_LIMIT = Throttle()
+
+
+class Control(threading.Event):
+    """A tab's cancel flag (set = cancel) that can also pause: transfers wait at the next block."""
+
+    def __init__(self):
+        super().__init__()
+        self._run = threading.Event()
+        self._run.set()
+
+    @property
+    def paused(self) -> bool:
+        return not self._run.is_set()
+
+    def pause(self):
+        self._run.clear()
+
+    def resume(self):
+        self._run.set()
+
+    def set(self):
+        super().set()
+        self._run.set()
+
+    def wait_while_paused(self):
+        while not self._run.wait(0.2):
+            if self.is_set():
+                break
+
+
 def friendly_error(exc: BaseException, host: str = '', port: int = 0, protocol: str = '') -> str:
     """Turn any exception into a short, plain-language explanation."""
     where = f'{host}:{port}' if host else 'the server'
@@ -65,6 +252,8 @@ def friendly_error(exc: BaseException, host: str = '', port: int = 0, protocol: 
         return str(exc)
     if isinstance(exc, CancelledError):
         return 'Cancelled.'
+    if isinstance(exc, TrustError):
+        return str(exc)
     if paramiko is not None and isinstance(exc, paramiko.AuthenticationException):
         return ('Login failed: the username or password was not accepted. Check them for typos '
                 '(copy/paste can add a trailing space).')
@@ -107,6 +296,8 @@ def friendly_error(exc: BaseException, host: str = '', port: int = 0, protocol: 
 
 def is_fatal_connect_error(exc: BaseException) -> bool:
     """Errors where retrying cannot possibly help."""
+    if isinstance(exc, (TrustError, FriendlyError)):
+        return True
     if paramiko is not None and isinstance(exc, paramiko.AuthenticationException):
         return True
     if isinstance(exc, ftplib.error_perm) and str(exc).startswith('530'):
@@ -198,6 +389,23 @@ class RemoteEntry:
     is_dir: bool
     size: int = 0
     mtime: Optional[int] = None
+    mode: Optional[int] = None
+
+
+def perms_to_mode(text: str) -> Optional[int]:
+    """'rwxr-xr-x' -> 0o755 (also accepts setuid/sticky letters)."""
+    if len(text) < 9:
+        return None
+    mode = 0
+    for i, ch in enumerate(text[:9]):
+        bit = 1 << (8 - i)
+        if ch in 'rwxsStT' and not (ch in 'ST'):
+            mode |= bit
+    return mode
+
+
+def mode_to_perms(mode: int) -> str:
+    return ''.join(c if mode & (1 << (8 - i)) else '-' for i, c in enumerate('rwxrwxrwx'))
 
 
 def _parse_ftp_time(value: str) -> Optional[int]:
@@ -226,7 +434,8 @@ def parse_list_line(line: str) -> Optional[RemoteEntry]:
             name = name.split(' -> ', 1)[0]
         if name in ('.', '..'):
             return None
-        return RemoteEntry(name, kind in ('d', 'l'), 0 if kind in ('d', 'l') else size, None)
+        return RemoteEntry(name, kind in ('d', 'l'), 0 if kind in ('d', 'l') else size, None,
+                           perms_to_mode(line[1:10]))
     m = _DOS_LIST.match(line)
     if m:
         name = m.group(4)
@@ -246,6 +455,8 @@ class ConnectionSettings:
     username: str = ''
     password: str = ''
     timeout: float = 20.0
+    key_file: str = ''        # SFTP: private key (OpenSSH / PEM). Its passphrase goes in `password`.
+    use_agent: bool = True    # SFTP: also try keys from Pageant / the OpenSSH agent
 
 
 class Remote:
@@ -277,6 +488,13 @@ class Remote:
     def rmdir(self, path: str): raise NotImplementedError
     def rename(self, old: str, new: str): raise NotImplementedError
     def set_mtime(self, path: str, mtime: int): raise NotImplementedError
+    def chmod(self, path: str, mode: int): raise NotImplementedError
+
+    def download_range(self, remote: str, offset: int, length: int, write: Callable[[bytes], None],
+                       cancel: Optional[threading.Event] = None):
+        """Stream bytes [offset, offset+length) of a remote file into write(). Used for parallel
+        big-file downloads; the connection may be left unusable afterwards (caller closes it)."""
+        raise NotImplementedError
 
     def upload(self, local: str, remote: str, progress: Callable[[int], None],
                cancel: Optional[threading.Event] = None, resume: bool = False):
@@ -312,8 +530,11 @@ class Remote:
 
     @staticmethod
     def _check_cancel(cancel):
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
+        if cancel is not None:
+            if getattr(cancel, 'paused', False):
+                cancel.wait_while_paused()
+            if cancel.is_set():
+                raise CancelledError()
 
 
 # ---------------------------------------------------------------------- resumable downloads
@@ -445,7 +666,21 @@ class LoggedFTP(_FtpLog, ftplib.FTP):
 
 
 class LoggedFTPTLS(_FtpLog, ftplib.FTP_TLS):
-    pass
+    """FTPS whose data connections resume the control connection's TLS session. Many servers
+    (vsftpd require_ssl_reuse, FileZilla Server, ProFTPD) refuse data connections without it -
+    plain Python ftplib does not do this, which is why some FTPS servers list nothing."""
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            session = getattr(self.sock, 'session', None)
+            try:
+                conn = self.context.wrap_socket(conn, server_hostname=self.host, session=session)
+            except Exception:
+                conn.close()
+                raise
+        self.data_sock = conn
+        return conn, size
 
 
 def _reply_code(exc: BaseException) -> str:
@@ -486,6 +721,8 @@ class FtpRemote(Remote):
         try:
             if self.tls:
                 ftp.auth()
+                der = ftp.sock.getpeercert(binary_form=True) or b''
+                TRUST.check('ftps', s.host, s.port, cert_fingerprint(der), 'certificate', cert_details(der))
             ftp.login(s.username, s.password)
             if self.tls:
                 ftp.prot_p()
@@ -506,7 +743,7 @@ class FtpRemote(Remote):
         self._mlsd_ok = self._use_mlsd and 'MLST' in self._features
         if self._mlsd_ok:
             try:
-                ftp.sendcmd('OPTS MLST type;size;modify;')
+                ftp.sendcmd('OPTS MLST type;size;modify;unix.mode;')
             except Exception:
                 pass
         self._binary()
@@ -659,7 +896,11 @@ class FtpRemote(Remote):
                     is_dir = typ == 'dir'
                     size = int(facts.get('size', 0) or 0) if not is_dir else 0
                     mt = _parse_ftp_time(facts['modify']) if 'modify' in facts else None
-                    out.append(RemoteEntry(name, is_dir, size, mt))
+                    try:
+                        mode = int(facts['unix.mode'], 8) & 0o7777 if 'unix.mode' in facts else None
+                    except ValueError:
+                        mode = None
+                    out.append(RemoteEntry(name, is_dir, size, mt, mode))
                 return out
             except FtpOpError as e:
                 if _reply_code(e) in ('500', '501', '502', '504'):
@@ -748,6 +989,9 @@ class FtpRemote(Remote):
         ts = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime('%Y%m%d%H%M%S')
         self._op('MFMT', path, lambda p: self.ftp.voidcmd(f'MFMT {ts} {p}'))
 
+    def chmod(self, path, mode):
+        self._op('SITE CHMOD', path, lambda p: self.ftp.voidcmd(f'SITE CHMOD {mode & 0o7777:o} {p}'))
+
     def upload(self, local, remote, progress, cancel=None, resume=False):
         """STOR the file. With resume=True (we started this upload earlier and the link dropped) the
         part the server already has is not sent again: REST <size> + STOR, or APPE on servers
@@ -758,6 +1002,7 @@ class FtpRemote(Remote):
         def cb(block):
             progress(len(block))
             self._check_cancel(cancel)
+            UP_LIMIT.take(len(block), cancel)
         self._binary()
         offset = 0
         if resume and total > 0:
@@ -805,6 +1050,7 @@ class FtpRemote(Remote):
             with open(tmp, 'ab' if offset else 'wb') as fh:
                 def cb(block):
                     self._check_cancel(cancel)
+                    DOWN_LIMIT.take(len(block), cancel)
                     fh.write(block)
                     progress(len(block))
                 if offset:
@@ -855,6 +1101,35 @@ class FtpRemote(Remote):
         self._op('RETR', remote, go)
         return bytes(out)
 
+    def download_range(self, remote, offset, length, write, cancel=None):
+        self._binary()
+
+        def go(p):
+            conn = self.ftp.transfercmd('RETR ' + p, rest=offset or None)
+            got = 0
+            try:
+                while got < length:
+                    self._check_cancel(cancel)
+                    chunk = conn.recv(min(CHUNK, length - got))
+                    if not chunk:
+                        break
+                    DOWN_LIMIT.take(len(chunk), cancel)
+                    write(chunk)
+                    got += len(chunk)
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if got < length:
+                raise EOFError(f'Range of {p} ended early ({got} of {length} bytes)')
+            # stopped mid-file on purpose: the server answers 426/451 (or 226); either is fine
+            try:
+                self.ftp.voidresp()
+            except (ftplib.error_temp, ftplib.error_perm, ftplib.error_reply):
+                pass
+        self._op('RETR', remote, go)
+
 
 # ------------------------------------------------------------------------------------- SFTP
 class SftpRemote(Remote):
@@ -868,28 +1143,30 @@ class SftpRemote(Remote):
             raise FriendlyError("SFTP needs the 'paramiko' package. Run: pip install paramiko")
         s = self.s
         sock = socket.create_connection((s.host, s.port), timeout=s.timeout)
-        transport = paramiko.Transport(sock)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        transport = paramiko.Transport(sock, default_window_size=SFTP_WINDOW,
+                                       default_max_packet_size=SFTP_MAX_PACKET)
         transport.banner_timeout = s.timeout
         t_start = time.time()
         try:
             try:
                 transport.start_client(timeout=s.timeout)
-                try:
-                    transport.auth_password(s.username, s.password)
-                except paramiko.BadAuthenticationType:
-                    def handler(title, instructions, fields):
-                        return [s.password for _ in fields]
-                    transport.auth_interactive(s.username, handler)
+                self._check_host_key(transport)
+                self._authenticate(transport)
                 if not transport.is_authenticated():
                     raise paramiko.AuthenticationException('not authenticated')
-            except paramiko.AuthenticationException:
+            except (paramiko.AuthenticationException, TrustError, FriendlyError):
                 raise
             except paramiko.SSHException:
                 if time.time() - t_start >= s.timeout - 0.5:
                     raise socket.timeout('SSH handshake timed out')
                 raise
             transport.set_keepalive(30)
-            self.sftp = paramiko.SFTPClient.from_transport(transport)
+            self.sftp = paramiko.SFTPClient.from_transport(transport, window_size=SFTP_WINDOW,
+                                                           max_packet_size=SFTP_MAX_PACKET)
             self.sftp.get_channel().settimeout(s.timeout)
         except Exception:
             try:
@@ -900,6 +1177,80 @@ class SftpRemote(Remote):
         self.client = transport
         self.preserves_mtime = True
         self.connected = True
+
+    def _check_host_key(self, transport):
+        """Known key -> carry on. New key -> TrustError (the window asks once). A key that differs
+        from the remembered one -> TrustError(changed). Keys already in ~/.ssh/known_hosts count."""
+        s = self.s
+        key = transport.get_remote_server_key()
+        fp, typ = ssh_fingerprint(key), key.get_name()
+        if TRUST.get('sftp', s.host, s.port) is None:
+            try:
+                hk = paramiko.HostKeys(os.path.expanduser('~/.ssh/known_hosts'))
+                name = s.host if s.port == 22 else f'[{s.host}]:{s.port}'
+                entry = hk.lookup(name)
+                if entry and typ in entry and entry[typ] == key:
+                    TRUST.accept('sftp', s.host, s.port, fp, typ)
+            except Exception:
+                pass
+        TRUST.check('sftp', s.host, s.port, fp, typ)
+
+    def _load_key(self, path: str):
+        s = self.s
+        path = os.path.expanduser(path.strip().strip('"'))
+        if not os.path.isfile(path):
+            raise FriendlyError(f'SSH key file not found: {path}')
+        if path.lower().endswith('.ppk'):
+            raise FriendlyError('That is a PuTTY .ppk key. In PuTTYgen choose Conversions > Export OpenSSH key, '
+                                'then pick the exported file.')
+        last = None
+        for cls in [getattr(paramiko, n, None) for n in ('Ed25519Key', 'ECDSAKey', 'RSAKey', 'DSSKey')]:
+            if cls is None:
+                continue
+            try:
+                return cls.from_private_key_file(path, password=s.password or None)
+            except paramiko.PasswordRequiredException:
+                raise FriendlyError('This SSH key is protected with a passphrase - type it in the password box.')
+            except (paramiko.SSHException, ValueError) as e:
+                last = e
+        raise FriendlyError(f'Could not read the SSH key {os.path.basename(path)}: {last}')
+
+    def _try_key(self, transport, key) -> bool:
+        try:
+            transport.auth_publickey(self.s.username, key)
+        except paramiko.AuthenticationException:
+            return False
+        return transport.is_authenticated()
+
+    def _authenticate(self, transport):
+        """Key file first (when given), then agent keys (no password typed), then password /
+        keyboard-interactive - the way most game hosts want it."""
+        s = self.s
+        if s.key_file:
+            if self._try_key(transport, self._load_key(s.key_file)):
+                self.log('Logged in with SSH key.')
+                return
+            if not s.password:
+                raise paramiko.AuthenticationException('the server did not accept that SSH key')
+        if s.use_agent and not s.password and not s.key_file:
+            try:
+                keys = list(paramiko.Agent().get_keys())[:4]
+            except Exception:
+                keys = []
+            for k in keys:
+                if self._try_key(transport, k):
+                    self.log('Logged in with a key from the SSH agent.')
+                    return
+        try:
+            transport.auth_password(s.username, s.password)
+        except paramiko.BadAuthenticationType as e:
+            if 'keyboard-interactive' not in (e.allowed_types or []) and 'password' not in (e.allowed_types or []):
+                raise FriendlyError('This server only accepts SSH keys. Pick your private key file under '
+                                    '"SSH key" in the Connect window.')
+
+            def handler(title, instructions, fields):
+                return [s.password for _ in fields]
+            transport.auth_interactive(s.username, handler)
 
     def close(self):
         self.connected = False
@@ -934,7 +1285,8 @@ class SftpRemote(Remote):
                 except IOError:
                     pass
             out.append(RemoteEntry(a.filename, is_dir, 0 if is_dir else a.st_size or 0,
-                                   int(a.st_mtime) if a.st_mtime is not None else None))
+                                   int(a.st_mtime) if a.st_mtime is not None else None,
+                                   stat_mod.S_IMODE(a.st_mode) if a.st_mode is not None else None))
         return out
 
     def stat(self, path):
@@ -945,7 +1297,8 @@ class SftpRemote(Remote):
             return None
         is_dir = stat_mod.S_ISDIR(a.st_mode or 0)
         return RemoteEntry(posixpath.basename(path) or '/', is_dir, 0 if is_dir else a.st_size or 0,
-                           int(a.st_mtime) if a.st_mtime is not None else None)
+                           int(a.st_mtime) if a.st_mtime is not None else None,
+                           stat_mod.S_IMODE(a.st_mode) if a.st_mode is not None else None)
 
     def mkdir(self, path):
         self.sftp.mkdir(norm_remote(path))
@@ -961,6 +1314,9 @@ class SftpRemote(Remote):
 
     def set_mtime(self, path, mtime):
         self.sftp.utime(norm_remote(path), (int(mtime), int(mtime)))
+
+    def chmod(self, path, mode):
+        self.sftp.chmod(norm_remote(path), mode & 0o7777)
 
     def upload(self, local, remote, progress, cancel=None, resume=False):
         remote = norm_remote(remote)
@@ -1000,6 +1356,7 @@ class SftpRemote(Remote):
                     block = src.read(CHUNK)
                     if not block:
                         break
+                    UP_LIMIT.take(len(block), cancel)
                     dst.write(block)
                     progress(len(block))
 
@@ -1025,6 +1382,7 @@ class SftpRemote(Remote):
                     block = src.read(CHUNK)
                     if not block:
                         break
+                    DOWN_LIMIT.take(len(block), cancel)
                     dst.write(block)
                     progress(len(block))
             if expect and expect[0] and os.path.getsize(tmp) < expect[0]:
@@ -1048,6 +1406,25 @@ class SftpRemote(Remote):
                 f.seek(offset)
             return f.read(length)
 
+    def download_range(self, remote, offset, length, write, cancel=None):
+        step = 32768
+        batch = 256          # 8 MB of requests in flight per batch
+        with self.sftp.open(norm_remote(remote), 'rb') as f:
+            pos, end = offset, offset + length
+            while pos < end:
+                self._check_cancel(cancel)
+                chunks = []
+                p = pos
+                while p < end and len(chunks) < batch:
+                    n = min(step, end - p)
+                    chunks.append((p, n))
+                    p += n
+                for data in f.readv(chunks):
+                    self._check_cancel(cancel)
+                    DOWN_LIMIT.take(len(data), cancel)
+                    write(data)
+                pos = p
+
 
 def make_remote(settings: ConnectionSettings) -> Remote:
     proto = settings.protocol.upper()
@@ -1061,7 +1438,8 @@ def make_remote(settings: ConnectionSettings) -> Remote:
 
 
 def test_connection(settings: ConnectionSettings) -> Tuple[bool, str]:
-    """Returns (ok, message). Never raises."""
+    """Returns (ok, message). Only raises TrustError (new / changed server identity) so the
+    window can ask the user."""
     r = None
     try:
         r = make_remote(settings)
@@ -1073,6 +1451,8 @@ def test_connection(settings: ConnectionSettings) -> Tuple[bool, str]:
         except Exception:
             extra = ''
         return True, f'Connected with {settings.protocol}. Starting folder: {cwd}.{extra}'
+    except TrustError:
+        raise
     except Exception as e:
         return False, friendly_error(e, settings.host, settings.port, settings.protocol)
     finally:
@@ -2429,6 +2809,8 @@ class Downloader(_Engine):
                     self.inflight -= min(got[0], t.size) if t.size else got[0]
                     got[0] = 0
                 self.rep.file_progress(t.rel, 0, t.size)
+                if self._segmented(conn, t, progress):
+                    return
                 conn.remote.download(t.remote, t.local, progress, self.cancel,
                                      expect=(t.size, t.mtime) if t.size else None)
             self.rep.log(f'Downloading {t.rel} ({human_size(t.size)})')
@@ -2478,6 +2860,101 @@ class Downloader(_Engine):
                 self.files_done += 1
                 self.done_bytes += t.size
         self._overall()
+
+    def _segmented(self, conn: _Conn, t: DownTask, progress) -> bool:
+        """A big file and connections to spare (nothing else waiting): fetch it as up to
+        SEGMENTS_MAX ranges at once, each on its own connection, straight into place in the
+        .part file. Returns False (and does nothing) when it does not apply."""
+        if t.size < SEGMENT_MIN or self.workers < 2 or self._extra_refused:
+            return False
+        tmp = t.local + '.part'
+        with self.lk:
+            spare = min(SEGMENTS_MAX, self.workers) - self.live
+            if self.q or not self.scan_finished or spare < 1 or os.path.exists(tmp):
+                return False
+        parts = spare + 1
+        span = -(-t.size // parts)
+        span = -(-span // CHUNK) * CHUNK
+        ranges = collections.deque((o, min(span, t.size - o)) for o in range(0, t.size, span))
+        # the main connection takes the LAST range so it reads to the end of the file and stays usable
+        last = ranges.pop()
+        os.makedirs(os.path.dirname(os.path.abspath(t.local)), exist_ok=True)
+        with open(tmp, 'wb') as fh:
+            fh.truncate(t.size)
+        lock = threading.Lock()
+        errors = []
+        extras = [_Conn(self, self.workers + i) for i in range(spare)]
+        self.rep.log(f'Big file: fetching {t.rel} in {len(ranges) + 1} parts at once.')
+
+        def fetch(remote, off, ln):
+            with open(tmp, 'r+b') as fh:
+                fh.seek(off)
+
+                def write(b):
+                    fh.write(b)
+                    progress(len(b))
+                remote.download_range(t.remote, off, ln, write, self.cancel)
+
+        def extra_worker(c: _Conn):
+            try:
+                c.ensure()
+            except Exception as e:
+                self.rep.log(f'Extra connection for {t.rel} not available ({self._fe(e)}); the others carry on.')
+                return
+            try:
+                while True:
+                    with lock:
+                        if errors or not ranges:
+                            return
+                        off, ln = ranges.popleft()
+                    fetch(c.remote, off, ln)
+            except BaseException as e:
+                with lock:
+                    errors.append(e)
+            finally:
+                c.kill()
+                with self.lk:
+                    if c in self._conns:
+                        self._conns.remove(c)
+        threads = [threading.Thread(target=extra_worker, args=(c,), daemon=True, name=f'maddrop-seg{c.idx}')
+                   for c in extras]
+        for th_ in threads:
+            th_.start()
+        main_dirty = False
+        try:
+            fetch(conn.remote, *last)
+            # ranges no extra connection could take: do them here (this connection is reopened after)
+            while True:
+                with lock:
+                    if errors or not ranges:
+                        break
+                    off, ln = ranges.popleft()
+                main_dirty = True
+                fetch(conn.remote, off, ln)
+        except BaseException as e:
+            with lock:
+                errors.append(e)
+        for th_ in threads:
+            while th_.is_alive():
+                th_.join(0.1)
+                if self.cancel.is_set():
+                    for c in extras:
+                        c.kill()
+        if main_dirty:
+            try:
+                conn.remote.close()
+            except Exception:
+                pass
+        if errors or self.cancel.is_set():
+            _part_remove(tmp)
+            if self.cancel.is_set():
+                raise CancelledError()
+            raise errors[0]
+        if os.path.getsize(tmp) != t.size:
+            _part_remove(tmp)
+            raise EOFError(f'Download of {t.remote} came back the wrong size')
+        os.replace(tmp, t.local)
+        return True
 
     def _is_folder(self, conn: _Conn, path: str) -> bool:
         try:
@@ -2600,8 +3077,15 @@ def selftest(args: List[str]) -> int:
                     want[os.path.relpath(name, src).replace(os.sep, '/')] = hashlib.md5(data).hexdigest()
         probe = make_remote(s)
         probe.log = log
-        probe.connect()
-        base = rjoin(probe.pwd(), 'ModDropSelfTest')
+        try:
+            probe.connect()
+        except TrustError as te:
+            log(f'TRUST: first connection, accepting {te.fingerprint}')
+            TRUST.accept(te.kind, te.host, te.port, te.fingerprint, te.key_type)
+            probe = make_remote(s)
+            probe.log = log
+            probe.connect()
+        base = rjoin(probe.pwd(), 'MadDropSelfTest')
         probe.close()
         up = Uploader(lambda: make_remote(s), rep, retry_delay=0.2, host_desc=(host, int(port), proto))
         r1 = up.run([os.path.join(src, f'Folder{f}') for f in range(3)], base)
@@ -2612,11 +3096,11 @@ def selftest(args: List[str]) -> int:
         r2 = dl.run([(base, None, 0)], dst)
         log(f'DOWNLOAD: {r2.summary()}  failed={r2.failed[:3]}')
         got = {}
-        for cur, _, files in os.walk(os.path.join(dst, 'ModDropSelfTest')):
+        for cur, _, files in os.walk(os.path.join(dst, 'MadDropSelfTest')):
             for fn in files:
                 p = os.path.join(cur, fn)
                 with open(p, 'rb') as fh:
-                    got[os.path.relpath(p, os.path.join(dst, 'ModDropSelfTest')).replace(os.sep, '/')] = \
+                    got[os.path.relpath(p, os.path.join(dst, 'MadDropSelfTest')).replace(os.sep, '/')] = \
                         hashlib.md5(fh.read()).hexdigest()
         ok = not r1.failed and not r2.failed and got == want and len(want) == 90
         log(f'COMPARE: {len(got)} of {len(want)} files identical = {got == want}')

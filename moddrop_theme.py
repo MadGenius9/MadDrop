@@ -1,5 +1,5 @@
 """
-ModDrop - look & feel: colour palettes, fonts, and every icon/logo (drawn with Pillow,
+MadDrop - look & feel: colour palettes, fonts, and every icon/logo (drawn with Pillow,
 so there are no image files to lose and the .exe needs no extra data).
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ from typing import Dict, Tuple
 
 from PIL import Image, ImageDraw, ImageFilter
 
-APP_TITLE = 'ModDrop'
+APP_TITLE = 'MadDrop'
 TAGLINE = 'fast file transfer'
 
 # (light, dark) pairs - CustomTkinter picks the one for the current mode
@@ -164,8 +164,8 @@ def write_ico(path: str, sizes=ICON_SIZES) -> None:
 
 def save_assets(folder: str) -> None:
     os.makedirs(folder, exist_ok=True)
-    draw_logo(256).save(os.path.join(folder, 'moddrop.png'))
-    write_ico(os.path.join(folder, 'moddrop.ico'))
+    draw_logo(256).save(os.path.join(folder, 'maddrop.png'))
+    write_ico(os.path.join(folder, 'maddrop.ico'))
 
 
 def resource_path(name: str) -> str:
@@ -175,7 +175,7 @@ def resource_path(name: str) -> str:
 
 
 def apply_icon(win) -> None:
-    """Give a Tk/CustomTkinter window the ModDrop icon (title bar + taskbar). CustomTkinter
+    """Give a Tk/CustomTkinter window the MadDrop icon (title bar + taskbar). CustomTkinter
     swaps in its own blue icon ~200 ms after a window opens, so apply again after 250 ms."""
 
     def go():
@@ -184,7 +184,7 @@ def apply_icon(win) -> None:
                 return
         except Exception:
             return
-        ico = resource_path('moddrop.ico')
+        ico = resource_path('maddrop.ico')
         if sys.platform.startswith('win') and os.path.exists(ico):
             try:
                 win.iconbitmap(default=ico)
@@ -380,4 +380,20 @@ def make_glyph(name: str, color: str, size: int = 18) -> Image.Image:
     elif name == 'folder':
         d.rounded_rectangle([3 * u, 6 * u, 21 * u, 19 * u], radius=2.5 * u, outline=col, width=w)
         line([(3.5, 9.5), (20.5, 9.5)], width=int(1.6 * u))
+    elif name == 'pause':
+        d.rounded_rectangle([6 * u, 5 * u, 10 * u, 19 * u], radius=1.2 * u, fill=col)
+        d.rounded_rectangle([14 * u, 5 * u, 18 * u, 19 * u], radius=1.2 * u, fill=col)
+    elif name == 'play':
+        d.polygon([(7 * u, 4.5 * u), (19.5 * u, 12 * u), (7 * u, 19.5 * u)], fill=col)
+    elif name == 'filter':
+        line([(4, 5), (20, 5), (14, 12.5), (14, 19), (10, 17), (10, 12.5), (4, 5)], width=int(1.8 * u))
+    elif name == 'shield':
+        line([(12, 3), (19.5, 6), (19, 13), (12, 21), (5, 13), (4.5, 6), (12, 3)], width=int(1.9 * u))
+        line([(8.5, 12), (11, 14.5), (15.5, 9.5)], width=int(1.9 * u))
+    elif name == 'lock':
+        d.rounded_rectangle([5 * u, 10.5 * u, 19 * u, 20.5 * u], radius=2 * u, outline=col, width=w)
+        d.arc([8 * u, 3.5 * u, 16 * u, 14 * u], start=180, end=360, fill=col, width=w)
+    elif name == 'bolt':
+        d.polygon([(13.5 * u, 2.5 * u), (5.5 * u, 13.5 * u), (11.5 * u, 13.5 * u), (10 * u, 21.5 * u),
+                   (18.5 * u, 10 * u), (12.5 * u, 10 * u)], fill=col)
     return img.resize((size, size), Image.LANCZOS)

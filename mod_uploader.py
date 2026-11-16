@@ -1,4 +1,4 @@
-"""ModDrop launcher.  Double-click run_windows.bat, or run:  python mod_uploader.py"""
+"""MadDrop launcher.  Run:  python mod_uploader.py   (the Windows build is MadDrop.exe)"""
 import sys
 
 

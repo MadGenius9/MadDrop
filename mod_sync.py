@@ -1,4 +1,4 @@
-"""ModDrop - folder sync with a preview.
+"""MadDrop - folder sync with a preview.
 
 1. `scan_local` / `scan_remote` list both folders (files and empty folders).
 2. `compare` turns the two listings into a list of SyncItem (new / changed / delete / conflict),

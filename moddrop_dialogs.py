@@ -1,4 +1,4 @@
-"""ModDrop - the bigger windows: Site manager, Sync preview, File preview, Editing list, master password."""
+"""MadDrop - the bigger windows: Site manager, Sync preview, File preview, Editing list, master password."""
 from __future__ import annotations
 
 import io

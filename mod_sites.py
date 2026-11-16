@@ -1,4 +1,4 @@
-"""ModDrop - saved sites ("site manager"), encrypted passwords and FileZilla import.
+"""MadDrop - saved sites ("site manager"), encrypted passwords and FileZilla import.
 
 * Passwords are encrypted before they touch the disk:
     - Windows: DPAPI (CryptProtectData through ctypes) - tied to the Windows user, no prompt.
