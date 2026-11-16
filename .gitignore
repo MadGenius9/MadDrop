@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+assets/
+version_info.txt
+MadDrop-Windows.zip
+mod_uploader_profiles.json
+moddrop_queue.json
+maddrop_known_hosts.json

@@ -674,7 +674,7 @@ class SettingsDialog(Dialog):
         ctk.CTkLabel(body, text='More connections move lots of small files much faster (default 3). Some hosts limit '
                                 'logins - MadDrop drops back on its own if the server says no. Applies to the next '
                                 'transfer.', font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
-                     wraplength=410).pack(fill='x', pady=(2, 0))
+                     wraplength=400).pack(fill='x', pady=(2, 0))
         self.app = app
 
         section('SPEED LIMIT  (0 = no limit)')
@@ -692,13 +692,13 @@ class SettingsDialog(Dialog):
         ctk.CTkLabel(body, text='Handy when an upload would otherwise slow down the game server or your stream. '
                                 'Applies right away, even to a transfer that is running. 1024 KB/s = 1 MB/s.',
                      font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
-                     wraplength=410).pack(fill='x', pady=(4, 0))
+                     wraplength=400).pack(fill='x', pady=(4, 0))
 
         section('TRANSFERS')
         ctk.CTkSwitch(body, text='Skip junk files and folders', variable=app.v_junk, font=app.f_base,
                       progress_color=th.ACCENT, text_color=th.TEXT, command=app.on_settings_changed).pack(anchor='w')
         ctk.CTkLabel(body, text='.git, .svn, .vs, __pycache__, Thumbs.db, desktop.ini, .DS_Store - counted in the summary.',
-                     font=app.f_small, wraplength=380, justify='left', text_color=th.MUTED,
+                     font=app.f_small, wraplength=350, justify='left', text_color=th.MUTED,
                      anchor='w').pack(fill='x', padx=48)
         r2 = ctk.CTkFrame(body, fg_color='transparent')
         r2.pack(fill='x', pady=(14, 0))
@@ -721,7 +721,7 @@ class SettingsDialog(Dialog):
             ctk.CTkSwitch(body, text=text, variable=var, font=app.f_base, progress_color=th.ACCENT, text_color=th.TEXT,
                           command=app.on_settings_changed).pack(anchor='w', pady=(14, 0))
             ctk.CTkLabel(body, text=tip, font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
-                         wraplength=380).pack(fill='x', padx=48)
+                         wraplength=350).pack(fill='x', padx=48)
         section('EDIT IN PLACE')
         cur = app.settings.get('editor', '')
         names = list(EDITOR_CHOICES)
@@ -738,7 +738,7 @@ class SettingsDialog(Dialog):
         self.editor_menu.pack(anchor='w')
         ctk.CTkLabel(body, text='What opens a server file when you press Edit (Enter / double-click). Files with '
                                 'no Windows program fall back to Notepad.', font=app.f_small, text_color=th.MUTED,
-                     anchor='w', justify='left', wraplength=410).pack(fill='x', pady=(4, 0))
+                     anchor='w', justify='left', wraplength=400).pack(fill='x', pady=(4, 0))
 
         section('UPDATES')
         upd = ctk.CTkFrame(body, fg_color='transparent')
@@ -753,14 +753,14 @@ class SettingsDialog(Dialog):
                       command=lambda: app.check_updates(manual=True)).pack(anchor='w', pady=(8, 0))
         ctk.CTkLabel(body, text=f'Updates come from github.com/{mad_update.REPO} (Releases). Your sites, '
                                 f'passwords and settings are kept.', font=app.f_small, text_color=th.MUTED,
-                     anchor='w', justify='left', wraplength=410).pack(fill='x', pady=(4, 0))
+                     anchor='w', justify='left', wraplength=400).pack(fill='x', pady=(4, 0))
 
         section('SECURITY')
         be = app.store.vault.backend
         ctk.CTkLabel(body, text='Saved passwords are encrypted with Windows (DPAPI): only your Windows account can read them.'
                      if be == 'dpapi' else
                      'Saved passwords are encrypted with your master password (scrypt + AES).',
-                     font=app.f_small, text_color=th.MUTED, anchor='w', justify='left', wraplength=410).pack(fill='x')
+                     font=app.f_small, text_color=th.MUTED, anchor='w', justify='left', wraplength=400).pack(fill='x')
         if be != 'dpapi':
             ctk.CTkButton(body, text='Set / change master password…', height=32, corner_radius=9, font=app.f_small,
                           fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
@@ -770,9 +770,9 @@ class SettingsDialog(Dialog):
         ctk.CTkLabel(body, text=f'Trusted servers: {n_known} (host keys / certificates you confirmed). If a server\'s '
                                 f'identity ever changes MadDrop stops and asks before sending anything.',
                      font=app.f_small, text_color=th.MUTED, anchor='w', justify='left',
-                     wraplength=410).pack(fill='x', pady=(10, 0))
+                     wraplength=400).pack(fill='x', pady=(10, 0))
         ctk.CTkLabel(body, text=f'Profiles file: {app.store.path}', font=app.f_tiny, text_color=th.MUTED, anchor='w',
-                     wraplength=410, justify='left').pack(fill='x', pady=(18, 0))
+                     wraplength=400, justify='left').pack(fill='x', pady=(18, 0))
         ctk.CTkLabel(body, text=f'{th.APP_TITLE} {core.APP_VERSION}', font=app.f_tiny, text_color=th.MUTED,
                      anchor='w').pack(fill='x', pady=(2, 0))
         row = ctk.CTkFrame(self, fg_color='transparent')
@@ -3402,7 +3402,12 @@ class App(*_BASES):
             if manual:
                 self.toast('Could not check for updates', mad_update.describe_error(err), 'error')
             return
-        if not info or not mad_update.is_newer(info['version'], core.APP_VERSION):
+        if info is None:
+            if manual:
+                self.toast('No releases yet', f'Nothing is published on github.com/{mad_update.REPO} yet - '
+                           f'you have the newest build.', 'info')
+            return
+        if not mad_update.is_newer(info['version'], core.APP_VERSION):
             if manual:
                 self.toast('You are up to date', f'{th.APP_TITLE} {core.APP_VERSION} is the newest version.', 'success')
             return

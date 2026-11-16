@@ -2912,7 +2912,14 @@ class Downloader(_Engine):
                 with lock:
                     errors.append(e)
             finally:
-                c.kill()
+                # a clean QUIT when all went well; on errors / cancel just drop the line
+                if errors or self.cancel.is_set():
+                    c.kill()
+                else:
+                    try:
+                        c.remote.close()
+                    except Exception:
+                        c.kill()
                 with self.lk:
                     if c in self._conns:
                         self._conns.remove(c)

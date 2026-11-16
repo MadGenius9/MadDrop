@@ -1,0 +1,38 @@
+# Tests
+
+Both test scripts talk to real servers. To set them up on Linux:
+
+```
+# SFTP: OpenSSH on 2222 with user mdtest / mdpass123 (see sshd_config in the session notes)
+/usr/sbin/sshd -f sshd_config
+# FTP on 2121 and FTPS on 2990 (pyftpdlib, self-signed certificate)
+python tests/ftpd_testserver.py
+```
+
+Then run:
+
+```
+python tests/test_engine.py 127.0.0.1 mdtest mdpass123 2222 2121 2990 path/to/ssh_private_key
+xvfb-run python tests/gui_smoke.py
+```
+
+`test_engine.py` checks the following:
+
+- trust on first use and changed-key refusal (SFTP + FTPS)
+- 8-connection round trips on all three protocols
+- chmod
+- 40 MB parallel-part downloads
+- the speed limit
+- pause / resume
+- SSH key login
+
+`gui_smoke.py` drives the real window:
+
+- connect
+- deploy with backup
+- filter
+- split panes
+- pause
+- edit in place
+- copy between server tabs
+- local rename and delete

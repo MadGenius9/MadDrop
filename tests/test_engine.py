@@ -189,10 +189,13 @@ if KEY:
 
 # cleanup
 for proto in ('SFTP', 'FTP', 'FTPS'):
-    r = core.make_remote(settings(proto))
-    r.connect()
-    core.delete_tree(r, core.rjoin(r.pwd(), f'mdt_{proto}'))
-    r.close()
+    try:
+        r = core.make_remote(settings(proto))
+        r.connect()
+        core.delete_tree(r, core.rjoin(r.pwd(), f'mdt_{proto}'))
+        r.close()
+    except Exception as e:
+        print(f'(cleanup {proto}: {e})')
 shutil.rmtree(TMP, ignore_errors=True)
 bad = [n for n, ok in results if not ok]
 print(f'\n{len(results) - len(bad)}/{len(results)} passed')

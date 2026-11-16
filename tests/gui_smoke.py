@@ -22,6 +22,7 @@ except core.TrustError as te:
 
 app = g.App(Path(D) / 'mod_uploader_profiles.json')
 app.choose = lambda *a, **k: next((b[1] for b in a[2] if b[2] in ('accent', 'danger')), True) if len(a) > 2 else True
+app.ask_conflict = lambda c: ('overwrite', True)
 opened = []
 app.opener = lambda path: opened.append(path)
 results = []
