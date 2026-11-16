@@ -1,6 +1,24 @@
 # Changelog
 
 ## 3.1 - MadDrop
+- **Compare folders** (Compare button or Ctrl+K). Both panes get FileZilla-style colours:
+  - yellow: only on that side
+  - red: size differs
+  - green: newer on that side
+  The middle column shows the counts.
+- **Bookmarks** per server: click the star in the Server pane, or press Ctrl+B to bookmark the
+  current folder.
+- **Live log viewer.** Right-click a server file and choose *Follow live…*. It follows the file as
+  it grows (like `tail -f`) on its own connection. 7 Days to Die `ERR` and `WRN` lines are
+  coloured, and you can show all lines, warnings or errors only, or lines containing some text.
+- **Scheduled backups** (clock button in the header, or right-click a server folder):
+  - Copies a server folder or file to the PC daily at a set time, or every N hours.
+  - Each copy goes into its own dated folder, and only the newest N copies are kept.
+  - Runs while MadDrop is open. It can also run when MadDrop is closed, through the Windows Task
+    Scheduler (`MadDrop.exe --backup "<name>"`).
+- **Fixes:**
+  - An SSH key file chosen in the Connect window is now saved with the site.
+  - The hover and drop-target highlights in the file lists now show over the striped rows.
 - **Renamed** ModDrop to MadDrop. It keeps the green crate icon and reads all your ModDrop sites,
   passwords and settings.
 - **Right-click menus** on both panes.

@@ -26,6 +26,15 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
   `MadDrop_Backups/<name>_<date>` (outside the Mods folder) and then uploads the new one.
 - **Layout like FileZilla.** Drag the gap between the PC and server panes, or above the Transfers
   panel, to resize them. MadDrop remembers the sizes.
+- **Compare folders** (Ctrl+K). Rows are coloured:
+  - yellow: only on that side
+  - red: size differs
+  - green: newer on that side
+- **Bookmarks** per server: the star button, or Ctrl+B.
+- **Live log viewer.** Right-click a server file and choose *Follow live…* to follow a server log
+  as it grows. Errors and warnings are coloured, and you can filter the lines.
+- **Scheduled backups** of a server folder to your PC, daily or every N hours, keeping the newest
+  N copies. They can also run when MadDrop is closed, through the Windows Task Scheduler.
 - **Filter box** on each pane. Type part of a name, or a pattern like `*.xml`.
 - **Tabs.** Connect to several servers at once and drag files from one server tab to another.
 - **Security.**

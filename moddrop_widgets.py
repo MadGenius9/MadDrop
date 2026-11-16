@@ -467,6 +467,12 @@ class Pane(ctk.CTkFrame):
             self.tree.insert('', 'end', iid=r['iid'], text='  ' + r['name'], image=self.app.icons.tree(r['icon']),
                              values=(r.get('size', ''), r.get('mtime', '')),
                              tags=('odd' if i % 2 else 'even',) + (('dir',) if r.get('is_dir') else ()))
+        hook = getattr(self.app, '_refresh_compare', None)
+        if hook is not None:
+            try:
+                hook()
+            except Exception:
+                pass
         real = [r for r in rows if r['iid'] != '..']
         if not real:
             self.empty_lbl.place(relx=0.5, rely=0.55, anchor='center')
@@ -548,11 +554,19 @@ def apply_tree_style(app, mode: str):
                  relief='flat', borderwidth=0, padding=(8, 6), lightcolor=c['head'], darkcolor=c['head'],
                  bordercolor=c['head'])
     st.map('Mod.Treeview.Heading', background=[('active', c['head'])], foreground=[('active', c['fg'])])
+    dark = mode == 'dark'
     for pane in getattr(app, 'panes', []):
+        # Tk gives the tag that was CREATED FIRST the final say, so the highlights are set up
+        # before the zebra stripes: drop target > hover > compare colours > stripes
+        pane.tree.tag_configure('drop', background=c['drop'], foreground=c['drop_fg'])
+        pane.tree.tag_configure('hover', background='#1d2420' if dark else '#eaf0ea')
+        # directory compare (FileZilla colours): only on this side / size differs / newer here
+        pane.tree.tag_configure('cmp_only', background='#3b3512' if dark else '#fff3bf')
+        pane.tree.tag_configure('cmp_diff', background='#45201f' if dark else '#ffdcdc')
+        pane.tree.tag_configure('cmp_newer', background='#173d22' if dark else '#d3f9d8')
         pane.tree.tag_configure('odd', background=c['alt'])
         pane.tree.tag_configure('even', background=c['bg'])
         pane.tree.tag_configure('dir', foreground=c['fg'])
-        pane.tree.tag_configure('drop', background=c['drop'], foreground=c['drop_fg'])
 
 
 class Segmented(ctk.CTkFrame):

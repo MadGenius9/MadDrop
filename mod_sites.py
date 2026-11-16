@@ -175,7 +175,7 @@ class ImportResult:
 
 
 SITE_FIELDS = ('preset', 'protocol', 'host', 'port', 'username', 'folder', 'notes', 'local_dir',
-               'remote_dir', 'last_remote_path')
+               'remote_dir', 'last_remote_path', 'key_file')
 
 
 class SiteStore(core.ProfileStore):

@@ -24,6 +24,7 @@ import mod_sites
 import mod_sync as sy
 import mod_tools as mt
 import mad_update
+import mad_backup
 import moddrop_theme as th
 from moddrop_dialogs import EditingDialog, PreviewWindow, SiteManagerDialog, SyncDialog, master_dialog
 from moddrop_widgets import (Icons, Pane, Segmented, Toasts, Tooltip, apply_tree_style, choose, prompt, Dialog,
@@ -877,7 +878,8 @@ class Session:
         self.v_key = tk.StringVar()
 
         self.remote = Pane(app, 'Server', 'not connected',
-                           [('up', 'Up one folder  (Backspace)', app.remote_up),
+                           [('star', 'Bookmarks  (Ctrl+B bookmarks this folder)', app.bookmarks_menu),
+                            ('up', 'Up one folder  (Backspace)', app.remote_up),
                             ('refresh', 'Refresh  (F5)', app.remote_refresh),
                             ('newfolder', 'New folder  (Ctrl+N)', app.remote_newfolder),
                             ('rename', 'Rename  (F2)', app.rename_selected),
@@ -990,6 +992,9 @@ class App(*_BASES):
         self.v_junk = tk.BooleanVar(value=bool(self.settings['skip_junk']))
         self.v_conflict = tk.StringVar(value=CONFLICT_NAMES.get(self.settings['conflict'], 'Always ask'))
         self.panes = []
+        self.compare_on = False
+        self._backups_running = set()
+        self._backups_dialog = None
         self.toasts = Toasts(self)
         self._build()
         self.new_session(show_card=False)
@@ -1128,6 +1133,11 @@ class App(*_BASES):
                                        command=self.open_site_manager)
         self.sites_btn.pack(side='right', padx=(0, 10))
         Tooltip(self.sites_btn, 'Site manager: saved servers with folders, notes and encrypted passwords')
+        self.backups_btn = ctk.CTkButton(inner, text='', width=40, height=38, corner_radius=10,
+                                         fg_color='transparent', hover_color=th.PANEL3,
+                                         image=self.icons.glyph('clock', 19), command=self.open_backups)
+        self.backups_btn.pack(side='right', padx=(0, 6))
+        Tooltip(self.backups_btn, 'Scheduled backups: copy a server folder to your PC on a timer')
         self.edit_pill = ctk.CTkButton(inner, text='', width=130, height=38, corner_radius=19, font=self.f_small,
                                        fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
                                        image=self.icons.glyph('pencil', 15), compound='left',
@@ -1188,7 +1198,7 @@ class App(*_BASES):
         mid = ctk.CTkFrame(self.left_slot, fg_color='transparent', width=104)
         mid.grid(row=0, column=1, sticky='ns', padx=(10, 0))
         mid.grid_propagate(False)
-        mid.rowconfigure((0, 3), weight=1)
+        mid.rowconfigure((0, 5), weight=1)
         self.up_btn = ctk.CTkButton(mid, text='Upload', image=self.icons.glyph('arrow_right', 26, on_accent=True),
                                     compound='top', width=92, height=92, corner_radius=22, font=self.f_bold,
                                     fg_color=th.ACCENT, hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT,
@@ -1199,6 +1209,15 @@ class App(*_BASES):
                                       hover_color=th.PANEL3, text_color=th.TEXT, border_width=1,
                                       border_color=th.BORDER, command=self.download_selected)
         self.down_btn.grid(row=2, column=0)
+        self.cmp_btn = ctk.CTkButton(mid, text='Compare', image=self.icons.glyph('compare', 16), compound='left',
+                                     width=92, height=34, corner_radius=11, font=self.f_small, fg_color='transparent',
+                                     hover_color=th.PANEL3, text_color=th.TEXT, border_width=1, border_color=th.BORDER,
+                                     command=self.toggle_compare)
+        self.cmp_btn.grid(row=3, column=0, pady=(14, 0))
+        self.cmp_lbl = ctk.CTkLabel(mid, text='', font=self.f_tiny, text_color=th.MUTED, justify='center')
+        self.cmp_lbl.grid(row=4, column=0, pady=(6, 0))
+        Tooltip(self.cmp_btn, 'Compare the two folders  (Ctrl+K)\nYellow = only on that side,  red = size differs,  '
+                              'green = newer on that side')
         Tooltip(self.up_btn, 'Upload selected PC items to the current server folder  (Ctrl+U)')
         Tooltip(self.down_btn, 'Download selected server items to the current PC folder  (Ctrl+D)')
 
@@ -1386,6 +1405,8 @@ class App(*_BASES):
         self.bind('<Control-d>', lambda e: self.download_selected())
         self.bind('<Control-n>', lambda e: self.remote_newfolder())
         self.bind('<Control-t>', lambda e: self.new_session(show_card=True))
+        self.bind('<Control-k>', lambda e: self.toggle_compare())
+        self.bind('<Control-b>', lambda e: self.bookmark_here())
         self.bind('<Control-w>', lambda e: self.close_session(self.cur))
         self.bind('<Control-Tab>', lambda e: self.select_session(
             self.sessions[(self.sessions.index(self.cur) + 1) % len(self.sessions)]))
@@ -1548,6 +1569,7 @@ class App(*_BASES):
                        f'passwords, folders and notes included.', 'success')
         if self.settings.get('check_updates', True):
             self.after(4000, lambda: self.check_updates(manual=False))
+        self._backup_after = self.after(20000, self._backup_tick)
 
     # -- sites -------------------------------------------------------------------------------
     def collect(self) -> Optional[core.ConnectionSettings]:
@@ -3142,8 +3164,10 @@ class App(*_BASES):
                 m.add_command(label='  Open with…',
                               command=lambda: self.edit_remote_path(paths[0], opener=mt.open_with_dialog))
                 m.add_command(label='  Preview', accelerator='Space', command=self.preview_selected)
+                m.add_command(label='  Follow live (log viewer)…', command=lambda: self.follow_log(paths[0]))
             elif one:
                 m.add_command(label='  Open', command=lambda: self.remote_go(paths[0]))
+                m.add_command(label='  Back up on a schedule…', command=lambda: self.open_backups(paths[0]))
             m.add_separator()
             m.add_command(label='  Rename…', accelerator='F2', state='normal' if one else 'disabled',
                           command=self.rename_selected)
@@ -3471,6 +3495,200 @@ class App(*_BASES):
             return
         self.destroy()
 
+    # -- directory compare ---------------------------------------------------------------------
+    def toggle_compare(self):
+        self.compare_on = not getattr(self, 'compare_on', False)
+        on = self.compare_on
+        self.cmp_btn.configure(fg_color=th.ACCENT if on else 'transparent',
+                               text_color=th.ACCENT_TEXT if on else th.TEXT,
+                               image=self.icons.glyph('compare', 16, on_accent=on))
+        self._refresh_compare()
+        if on and not self.connected:
+            self.toast('Compare is on', 'Connect to a server to see the differences.', 'info')
+
+    def _compare_states(self):
+        loc = {}
+        if self.local_path:
+            try:
+                with os.scandir(self.local_path) as it:
+                    for e in it:
+                        try:
+                            st = e.stat()
+                            loc[e.name] = (e.is_dir(), st.st_size, int(st.st_mtime), e.path)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+        rem = {n: (e.is_dir, e.size or 0, e.mtime) for n, e in self.remote_entries.items()}
+        left, right = {}, {}
+        for n, (is_dir, size, mtime, iid) in loc.items():
+            o = rem.get(n)
+            if o is None:
+                left[iid] = 'cmp_only'
+                continue
+            if is_dir or o[0]:
+                continue
+            if size != o[1]:
+                left[iid] = right[n] = 'cmp_diff'
+            elif mtime and o[2] and abs(mtime - o[2]) > 120:
+                if mtime > o[2]:
+                    left[iid] = 'cmp_newer'
+                else:
+                    right[n] = 'cmp_newer'
+        for n in rem:
+            if n not in loc:
+                right[n] = 'cmp_only'
+        return left, right
+
+    def _refresh_compare(self):
+        if not hasattr(self, 'cmp_lbl') or self.cur is None:
+            return
+        on = getattr(self, 'compare_on', False) and self.connected and bool(self.local_path)
+        left, right = self._compare_states() if on else ({}, {})
+        for pane, states in ((self.local, left), (self.remote, right)):
+            t = pane.tree
+            for iid in t.get_children():
+                tags = [x for x in t.item(iid, 'tags') if not str(x).startswith('cmp_')]
+                if iid in states:
+                    tags.append(states[iid])
+                t.item(iid, tags=tags)
+        if on:
+            only = sum(1 for v in left.values() if v == 'cmp_only') + sum(1 for v in right.values() if v == 'cmp_only')
+            diff = sum(1 for v in right.values() if v == 'cmp_diff')
+            newer = sum(1 for v in list(left.values()) + list(right.values()) if v == 'cmp_newer')
+            self.cmp_lbl.configure(text=(f'{diff} differ\n{only} one side\n{newer} newer' if left or right
+                                         else 'Identical'))
+        else:
+            self.cmp_lbl.configure(text='')
+
+    # -- bookmarks -----------------------------------------------------------------------------
+    def _site_key(self) -> str:
+        c = self.conn
+        return f'{c.protocol}|{c.host.lower()}|{c.port}|{c.username}' if c else ''
+
+    def _bookmarks(self) -> List[str]:
+        return self.settings.setdefault('bookmarks', {}).setdefault(self._site_key(), [])
+
+    def bookmark_here(self):
+        if not self._need_connection():
+            return
+        bm = self._bookmarks()
+        if self.remote_path in bm:
+            bm.remove(self.remote_path)
+            self.toast('Bookmark removed', self.remote_path, 'info')
+        else:
+            bm.append(self.remote_path)
+            bm.sort(key=str.lower)
+            self.toast('Bookmarked', f'{self.remote_path}  -  find it under the star.', 'success')
+        self._save_settings()
+
+    def bookmarks_menu(self):
+        if not self._need_connection():
+            return
+        bm = self._bookmarks()
+        m = self._menu()
+        here = self.remote_path
+        if here in bm:
+            m.add_command(label='  Remove this folder from bookmarks', accelerator='Ctrl+B', command=self.bookmark_here)
+        else:
+            m.add_command(label='  Bookmark this folder', accelerator='Ctrl+B', command=self.bookmark_here)
+        m.add_separator()
+        if bm:
+            for p in bm:
+                m.add_command(label=('  ✔ ' if p == here else '      ') + p, command=lambda p=p: self.remote_go(p))
+            m.add_separator()
+            sub = self._menu(m)
+            for p in bm:
+                sub.add_command(label='  ' + p, command=lambda p=p: (self._bookmarks().remove(p), self._save_settings()))
+            m.add_cascade(label='  Remove…', menu=sub)
+        else:
+            m.add_command(label='  No bookmarks for this server yet', state='disabled')
+        x, y = self.winfo_pointerxy()
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    # -- live log ------------------------------------------------------------------------------
+    def follow_log(self, path: str):
+        if not self._need_connection():
+            return
+        return LogViewer(self, self.sess, path)
+
+    # -- scheduled backups -------------------------------------------------------------------
+    def _backup_jobs(self) -> List[dict]:
+        return self.settings.setdefault('backups', [])
+
+    def open_backups(self, prefill_remote: Optional[str] = None):
+        return BackupsDialog(self, prefill_remote).run()
+
+    def _backup_tick(self):
+        try:
+            for job in list(self._backup_jobs()):
+                if job.get('windows_task') and mad_backup.can_schedule_windows():
+                    continue          # Windows Task Scheduler runs this one
+                if mad_backup.is_due(job) and job['id'] not in self._backups_running:
+                    self.run_backup_job(job, manual=False)
+        except Exception:
+            traceback.print_exc()
+        self._backup_after = self.after(60000, self._backup_tick)
+
+    def run_backup_job(self, job: dict, manual: bool = True):
+        if job['id'] in self._backups_running:
+            if manual:
+                self.toast('Already running', job['name'], 'info')
+            return
+        prof = self.store.get(job['site'])
+        if not prof:
+            self._backup_done(job, False, f'Saved site "{job["site"]}" no longer exists.', manual)
+            return
+        v = self.store.vault
+        if not manual and self.store.has_password(job['site']) and v.uses_master and not v.unlocked:
+            job['last_result'] = 'Waiting: unlock your master password (open the site once) to run it.'
+            return
+        pw = self._site_password(job['site'])
+        if pw is None:
+            self._backup_done(job, False, 'The saved password could not be read.', manual)
+            return
+        conn = core.ConnectionSettings(prof.get('protocol', 'SFTP'), prof['host'], int(prof.get('port') or 22),
+                                       prof.get('username', ''), pw or '', key_file=prof.get('key_file', ''))
+        self._backups_running.add(job['id'])
+        app = self
+        workers = int(self.v_workers.get())
+
+        class Rep(core.Reporter):
+            def log(self, m):
+                if m.startswith(('Done', 'FAILED', 'Big file')) or 'connection' in m.lower() and 'fail' in m.lower():
+                    app.post(lambda m=m: app.cur.transfers.log(f'[Backup {job["name"]}] {m}'), None)
+        self.cur.transfers.log(f'[Backup {job["name"]}] Starting: {conn.host}:{job["remote"]} -> {job["local"]}')
+        if manual:
+            self.toast('Backup started', f'{job["name"]}: {job["remote"]} → {job["local"]}', 'info')
+
+        def work():
+            try:
+                ok, msg = mad_backup.run_backup(job, conn, Rep(), workers=workers)
+            except Exception as e:
+                ok, msg = False, core.friendly_error(e, conn.host, conn.port, conn.protocol)
+            self.post(lambda: self._backup_done(job, ok, msg, manual), None)
+        threading.Thread(target=work, daemon=True, name='maddrop-backup').start()
+
+    def _backup_done(self, job, ok, msg, manual):
+        self._backups_running.discard(job['id'])
+        job['last_run'] = int(time.time())
+        job['last_result'] = ('OK: ' if ok else 'FAILED: ') + msg
+        self._save_settings()
+        self.cur.transfers.log(f'[Backup {job["name"]}] {job["last_result"]}')
+        if ok:
+            self.toast(f'Backup “{job["name"]}” done', msg, 'success')
+        else:
+            self.toast(f'Backup “{job["name"]}” failed', msg, 'error')
+        dlg = getattr(self, '_backups_dialog', None)
+        if dlg is not None:
+            try:
+                dlg.refresh()
+            except Exception:
+                pass
+
 
 def site_label(job: dict) -> str:
     s = job.get('site', {})
@@ -3479,6 +3697,420 @@ def site_label(job: dict) -> str:
 
 for _n in SESSION_ATTRS:
     setattr(App, _n, _S(_n))
+
+
+class LogViewer(ctk.CTkToplevel):
+    """Follow a server file live (like tail -f): a 7 Days to Die output_log, a server log...
+    Uses its own connection, so browsing and transfers carry on meanwhile."""
+    POLL = 2.0
+    TAIL = 96 * 1024
+    MAX_LINES = 20000
+
+    def __init__(self, app, sess, path: str):
+        super().__init__(app)
+        self.app, self.sess, self.path = app, sess, path
+        self.conn = sess.conn
+        self.stop = threading.Event()
+        self.paused = False
+        self.lines = []
+        self._partial = ''
+        self.title(f'{posixpath.basename(path)} - live  ·  {th.APP_TITLE}')
+        th.apply_icon(self)
+        self.configure(fg_color=th.BG)
+        self.geometry('1040x640')
+        self.minsize(640, 360)
+        top = ctk.CTkFrame(self, fg_color=th.PANEL, corner_radius=0)
+        top.pack(fill='x')
+        ctk.CTkLabel(top, text='', image=app.icons.glyph('log', 18)).pack(side='left', padx=(14, 6), pady=10)
+        ctk.CTkLabel(top, text=elide(f'{self.conn.host}:{path}', 70), font=app.f_bold,
+                     text_color=th.TEXT).pack(side='left')
+        self.pause_btn = ctk.CTkButton(top, text='Pause', width=90, height=30, corner_radius=9, font=app.f_small,
+                                       fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                                       image=app.icons.glyph('pause', 13), compound='left', command=self.toggle)
+        self.pause_btn.pack(side='right', padx=(6, 14))
+        ctk.CTkButton(top, text='Clear', width=70, height=30, corner_radius=9, font=app.f_small, fg_color=th.PANEL3,
+                      hover_color=th.BORDER, text_color=th.TEXT, command=self.clear).pack(side='right', padx=6)
+        self.v_only = tk.StringVar(value='All lines')
+        Segmented(top, app, ['All lines', 'Warnings', 'Errors'], variable=self.v_only, height=30, width=86,
+                  command=lambda v: self.render()).pack(side='right', padx=6)
+        self.find = ctk.CTkEntry(top, width=170, height=30, corner_radius=9, font=app.f_small, fg_color=th.PANEL2,
+                                 border_color=th.BORDER, placeholder_text='Show lines with…')
+        self.find.pack(side='right', padx=6)
+        self.find.bind('<KeyRelease>', lambda e: self._find_soon())
+        self._find_after = None
+        self.text = ctk.CTkTextbox(self, font=app.f_mono, wrap='none', fg_color=th.PANEL2, text_color=th.TEXT,
+                                   corner_radius=0)
+        self.text.pack(fill='both', expand=True)
+        tb = self.text._textbox
+        tb.tag_configure('err', foreground='#f87171')
+        tb.tag_configure('wrn', foreground='#fb923c')
+        self.text.configure(state='disabled')
+        self.status = ctk.CTkLabel(self, text='Connecting…', font=app.f_small, text_color=th.MUTED, anchor='w')
+        self.status.pack(fill='x', padx=12, pady=4)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        threading.Thread(target=self._run, daemon=True, name='maddrop-log').start()
+
+    # -- worker thread
+    def _run(self):
+        r = None
+        offset = None
+        while not self.stop.is_set():
+            try:
+                if r is None or not r.connected:
+                    r = core.make_remote(self.conn)
+                    r.connect()
+                st = r.stat(self.path)
+                if st is None or st.is_dir:
+                    self._ui(lambda: self.status.configure(text='The file is not there (yet) - still watching…'))
+                else:
+                    size = st.size or 0
+                    if offset is None:
+                        offset = max(0, size - self.TAIL)
+                        first = offset > 0
+                    else:
+                        first = False
+                    if size < offset:
+                        offset = 0
+                        self._ui(lambda: self._add('----- the file was restarted -----\n'))
+                    if size > offset and not self.paused:
+                        n = min(size - offset, 2 * 1024 * 1024)
+                        data = r.read_range(self.path, offset, n)
+                        offset += len(data)
+                        text = data.decode('utf-8', errors='replace')
+                        if first and '\n' in text:
+                            text = text.split('\n', 1)[1]
+                        self._ui(lambda t=text: self._add(t))
+                        if offset < size:
+                            continue
+                    stamp = time.strftime('%H:%M:%S')
+                    self._ui(lambda s=size, t=stamp: self.status.configure(
+                        text=f"{'Paused' if self.paused else 'Following'}  ·  {core.human_size(s)}  ·  checked {t}"))
+            except Exception as e:
+                msg = core.friendly_error(e, self.conn.host, self.conn.port, self.conn.protocol)
+                self._ui(lambda m=msg: self.status.configure(text=f'Reconnecting in 5 s - {m}'))
+                try:
+                    if r is not None:
+                        r.close()
+                except Exception:
+                    pass
+                r = None
+                self.stop.wait(5)
+                continue
+            self.stop.wait(self.POLL)
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    def _ui(self, fn):
+        if not self.stop.is_set():
+            self.app.post(lambda: None if self.stop.is_set() else fn(), None)
+
+    # -- UI
+    @staticmethod
+    def _kind(line: str) -> str:
+        u = line.upper()
+        if ' ERR ' in u or 'ERROR' in u or 'EXCEPTION' in u:
+            return 'err'
+        if ' WRN ' in u or 'WARN' in u:
+            return 'wrn'
+        return ''
+
+    def _wanted(self, line: str) -> bool:
+        mode = self.v_only.get()
+        k = self._kind(line)
+        if mode == 'Errors' and k != 'err':
+            return False
+        if mode == 'Warnings' and not k:
+            return False
+        f = self.find.get().strip().lower()
+        return not f or f in line.lower()
+
+    def _add(self, text: str):
+        text = self._partial + text
+        parts = text.split('\n')
+        self._partial = parts.pop()
+        new = [p.rstrip('\r') for p in parts]
+        self.lines.extend(new)
+        if len(self.lines) > self.MAX_LINES:
+            del self.lines[:len(self.lines) - self.MAX_LINES]
+            self.render()
+            return
+        self._append([ln for ln in new if self._wanted(ln)])
+
+    def _append(self, lines):
+        if not lines:
+            return
+        tb = self.text._textbox
+        at_end = tb.yview()[1] > 0.995
+        self.text.configure(state='normal')
+        for ln in lines:
+            tb.insert('end', ln + '\n', self._kind(ln) or ())
+        self.text.configure(state='disabled')
+        if at_end:
+            tb.see('end')
+
+    def render(self):
+        self.text.configure(state='normal')
+        self.text._textbox.delete('1.0', 'end')
+        self.text.configure(state='disabled')
+        self._append([ln for ln in self.lines if self._wanted(ln)])
+        self.text._textbox.see('end')
+
+    def _find_soon(self):
+        if self._find_after:
+            self.after_cancel(self._find_after)
+        self._find_after = self.after(250, self.render)
+
+    def toggle(self):
+        self.paused = not self.paused
+        self.pause_btn.configure(text='Resume' if self.paused else 'Pause',
+                                 image=self.app.icons.glyph('play' if self.paused else 'pause', 13))
+
+    def clear(self):
+        self.lines.clear()
+        self.render()
+
+    def close(self):
+        self.stop.set()
+        self.destroy()
+
+
+class BackupsDialog(Dialog):
+    """Scheduled backups: a server folder copied to the PC on a timer, keeping the last N copies."""
+
+    def __init__(self, app, prefill_remote: Optional[str] = None):
+        super().__init__(app, 'Scheduled backups', 720)
+        self.app = app
+        app._backups_dialog = self
+        head = ctk.CTkFrame(self, fg_color='transparent')
+        head.pack(fill='x', padx=22, pady=(20, 4))
+        ctk.CTkLabel(head, text='Scheduled backups', font=app.f_title, text_color=th.TEXT).pack(side='left')
+        ctk.CTkButton(head, text='New backup', height=34, corner_radius=10, font=app.f_bold, fg_color=th.ACCENT,
+                      hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT, image=app.icons.glyph('plus', 15,
+                      on_accent=True), compound='left', command=lambda: self.edit(None)).pack(side='right')
+        ctk.CTkLabel(self, text='Copies a server folder (saves, configs, Mods…) to your PC into a new dated folder each '
+                                'time and keeps the newest few. Runs while MadDrop is open - or always, with the '
+                                'Windows Task Scheduler option.', font=app.f_small, text_color=th.MUTED,
+                     justify='left', anchor='w', wraplength=670).pack(fill='x', padx=22)
+        self.list = ctk.CTkScrollableFrame(self, fg_color=th.PANEL2, corner_radius=12, height=300)
+        self.list.pack(fill='both', expand=True, padx=22, pady=12)
+        btns = ctk.CTkFrame(self, fg_color='transparent')
+        btns.pack(fill='x', padx=22, pady=(0, 18))
+        ctk.CTkButton(btns, text='Close', height=36, corner_radius=10, font=app.f_bold, fg_color=th.PANEL3,
+                      hover_color=th.BORDER, text_color=th.TEXT, command=self.destroy).pack(side='right')
+        self.refresh()
+        if prefill_remote:
+            self.after(150, lambda: self.edit(None, prefill_remote))
+
+    def destroy(self):
+        if getattr(self.app, '_backups_dialog', None) is self:
+            self.app._backups_dialog = None
+        super().destroy()
+
+    def refresh(self):
+        for w in self.list.winfo_children():
+            w.destroy()
+        jobs = self.app._backup_jobs()
+        if not jobs:
+            ctk.CTkLabel(self.list, text='No backups yet. Press “New backup”, or right-click a server folder and '
+                                         'choose “Back up on a schedule…”.', font=self.app.f_small,
+                         text_color=th.MUTED, wraplength=600).pack(pady=40)
+            return
+        for job in jobs:
+            self._row(job)
+
+    def _when(self, job) -> str:
+        how = (f"every day at {job.get('at', '03:00')}" if job.get('mode') != 'hours'
+               else f"every {job.get('hours', 6)} hours")
+        if not job.get('enabled', True):
+            return 'Paused'
+        nxt = mad_backup.next_run(job)
+        return f"{how}  ·  next {nxt:%a %H:%M}" + ('  ·  Windows task' if job.get('windows_task') else '')
+
+    def _row(self, job):
+        a = self.app
+        f = ctk.CTkFrame(self.list, fg_color=th.PANEL, corner_radius=10)
+        f.pack(fill='x', padx=6, pady=5)
+        f.columnconfigure(0, weight=1)
+        running = job['id'] in a._backups_running
+        ctk.CTkLabel(f, text=job['name'] + ('   (running…)' if running else ''), font=a.f_bold, text_color=th.TEXT,
+                     anchor='w').grid(row=0, column=0, sticky='w', padx=12, pady=(8, 0))
+        ctk.CTkLabel(f, text=elide(f"{job['site']}: {job['remote']}  →  {job['local']}", 90), font=a.f_small,
+                     text_color=th.MUTED, anchor='w').grid(row=1, column=0, sticky='w', padx=12)
+        res = job.get('last_result') or 'Not run yet'
+        last = time.strftime('%b %d %H:%M', time.localtime(job['last_run'])) + ' - ' if job.get('last_run') else ''
+        ctk.CTkLabel(f, text=self._when(job), font=a.f_small, text_color=th.TEXT, anchor='w').grid(
+            row=2, column=0, sticky='w', padx=12)
+        ctk.CTkLabel(f, text=elide(last + res, 95), font=a.f_small, anchor='w',
+                     text_color=th.DANGER if res.startswith('FAILED') else th.MUTED).grid(
+            row=3, column=0, sticky='w', padx=12, pady=(0, 8))
+        bx = ctk.CTkFrame(f, fg_color='transparent')
+        bx.grid(row=0, column=1, rowspan=4, padx=10)
+        for text, cmd, kind in (('Run now', lambda: (a.run_backup_job(job, manual=True), self.refresh()), 'accent'),
+                                ('Open folder', lambda: a._safe(mt.default_opener, job['local'], 'windows'), ''),
+                                ('Edit', lambda: self.edit(job), ''), ('Delete', lambda: self.delete(job), 'danger')):
+            ctk.CTkButton(bx, text=text, width=96, height=28, corner_radius=8, font=a.f_small,
+                          fg_color=th.ACCENT if kind == 'accent' else th.PANEL3,
+                          hover_color=th.ACCENT_HOVER if kind == 'accent' else th.BORDER,
+                          text_color=th.ACCENT_TEXT if kind == 'accent' else (th.DANGER if kind == 'danger' else th.TEXT),
+                          state='disabled' if running and text == 'Run now' else 'normal',
+                          command=cmd).pack(pady=2)
+
+    def delete(self, job):
+        if not self.app.choose('Delete this backup job?', f"“{job['name']}” stops running. The backups already "
+                               f"saved in {job['local']} are kept.", [('Cancel', False, 'plain'),
+                                                                       ('Delete job', True, 'danger')], icon='warn'):
+            return
+        if job.get('windows_task'):
+            mad_backup.remove_windows_task(job)
+        self.app._backup_jobs().remove(job)
+        self.app._save_settings()
+        self.refresh()
+
+    def edit(self, job, prefill_remote=None):
+        a = self.app
+        sites = a.store.names()
+        if not sites:
+            a.toast('Save the server first', 'Backups use a saved site (with its password). Connect with “Save as '
+                                              'site” ticked, then try again.', 'info')
+            return
+        new = job is None
+        if new:
+            site = a.v_profile.get() if a.v_profile.get() in sites else sites[0]
+            remote = prefill_remote or (a.remote_path if a.connected else '/')
+            local = os.path.join(str(Path.home()), 'Documents', 'MadDrop Backups')
+            job = mad_backup.new_job(posixpath.basename(remote.rstrip('/')) or site, site, remote, local)
+        form = BackupForm(a, job, sites, new)
+        form.run()
+        if form.result is None:
+            return
+        old = dict(job)
+        job.update(form.result)
+        if new:
+            a._backup_jobs().append(job)
+        if mad_backup.can_schedule_windows():
+            if old.get('windows_task') and (not job['windows_task'] or old['name'] != job['name']):
+                mad_backup.remove_windows_task(old)
+            if job['windows_task']:
+                ok, msg = mad_backup.install_windows_task(job)
+                if not ok:
+                    job['windows_task'] = False
+                    a.toast('Could not add the Windows task', msg, 'error')
+        a._save_settings()
+        self.refresh()
+
+
+class BackupForm(Dialog):
+    def __init__(self, app, job, sites, new):
+        super().__init__(app, 'New backup' if new else 'Edit backup', 560)
+        self.job = job
+        body = ctk.CTkFrame(self, fg_color='transparent')
+        body.pack(fill='both', expand=True, padx=22, pady=(20, 6))
+        ctk.CTkLabel(body, text='New backup' if new else 'Edit backup', font=app.f_title, text_color=th.TEXT,
+                     anchor='w').pack(fill='x')
+
+        def lab(t):
+            ctk.CTkLabel(body, text=t, font=app.f_tiny, text_color=th.MUTED, anchor='w').pack(fill='x', pady=(12, 2))
+
+        def entry(var, **k):
+            e = ctk.CTkEntry(body, textvariable=var, height=34, corner_radius=9, font=app.f_base, fg_color=th.PANEL2,
+                             border_color=th.BORDER, **k)
+            e.pack(fill='x')
+            return e
+        self.v_name = tk.StringVar(value=job['name'])
+        self.v_site = tk.StringVar(value=job['site'] if job['site'] in sites else sites[0])
+        self.v_remote = tk.StringVar(value=job['remote'])
+        self.v_local = tk.StringVar(value=job['local'])
+        self.v_mode = tk.StringVar(value='Every N hours' if job.get('mode') == 'hours' else 'Daily')
+        self.v_at = tk.StringVar(value=job.get('at', '03:00'))
+        self.v_hours = tk.StringVar(value=str(job.get('hours', 6)))
+        self.v_keep = tk.StringVar(value=str(job.get('keep', 7)))
+        self.v_on = tk.BooleanVar(value=job.get('enabled', True))
+        self.v_task = tk.BooleanVar(value=job.get('windows_task', False))
+        lab('NAME')
+        entry(self.v_name)
+        lab('SAVED SITE')
+        ctk.CTkOptionMenu(body, values=sites, variable=self.v_site, height=32, fg_color=th.PANEL3,
+                          button_color=th.PANEL3, button_hover_color=th.BORDER, text_color=th.TEXT,
+                          font=app.f_base, dynamic_resizing=False, width=516).pack(anchor='w')
+        lab('SERVER FOLDER TO BACK UP')
+        entry(self.v_remote, placeholder_text='/Saves')
+        lab('PC FOLDER TO PUT THE COPIES IN')
+        row = ctk.CTkFrame(body, fg_color='transparent')
+        row.pack(fill='x')
+        ctk.CTkEntry(row, textvariable=self.v_local, height=34, corner_radius=9, font=app.f_base, fg_color=th.PANEL2,
+                     border_color=th.BORDER).pack(side='left', fill='x', expand=True)
+        ctk.CTkButton(row, text='Browse…', width=86, height=34, corner_radius=9, font=app.f_small, fg_color=th.PANEL3,
+                      hover_color=th.BORDER, text_color=th.TEXT, command=self._browse).pack(side='left', padx=(6, 0))
+        lab('WHEN')
+        when = ctk.CTkFrame(body, fg_color='transparent')
+        when.pack(fill='x')
+        Segmented(when, app, ['Daily', 'Every N hours'], variable=self.v_mode, height=32, width=120).pack(side='left')
+        ctk.CTkLabel(when, text='at', font=app.f_base, text_color=th.TEXT).pack(side='left', padx=(12, 4))
+        ctk.CTkEntry(when, textvariable=self.v_at, width=64, height=32, corner_radius=8, font=app.f_mono,
+                     fg_color=th.PANEL2, border_color=th.BORDER).pack(side='left')
+        ctk.CTkLabel(when, text='or every', font=app.f_base, text_color=th.TEXT).pack(side='left', padx=(12, 4))
+        ctk.CTkEntry(when, textvariable=self.v_hours, width=44, height=32, corner_radius=8, font=app.f_mono,
+                     fg_color=th.PANEL2, border_color=th.BORDER).pack(side='left')
+        ctk.CTkLabel(when, text='h', font=app.f_base, text_color=th.TEXT).pack(side='left', padx=(4, 0))
+        lab('KEEP THE NEWEST')
+        k = ctk.CTkFrame(body, fg_color='transparent')
+        k.pack(fill='x')
+        ctk.CTkEntry(k, textvariable=self.v_keep, width=60, height=32, corner_radius=8, font=app.f_mono,
+                     fg_color=th.PANEL2, border_color=th.BORDER).pack(side='left')
+        ctk.CTkLabel(k, text='copies (older ones are deleted from the PC folder)', font=app.f_small,
+                     text_color=th.MUTED).pack(side='left', padx=8)
+        ctk.CTkSwitch(body, text='Enabled', variable=self.v_on, font=app.f_base, progress_color=th.ACCENT,
+                      text_color=th.TEXT).pack(anchor='w', pady=(14, 0))
+        sw = ctk.CTkSwitch(body, text='Also run when MadDrop is closed (Windows Task Scheduler)', variable=self.v_task,
+                           font=app.f_base, progress_color=th.ACCENT, text_color=th.TEXT)
+        sw.pack(anchor='w', pady=(8, 0))
+        if not mad_backup.can_schedule_windows():
+            sw.configure(state='disabled')
+        btns = ctk.CTkFrame(self, fg_color='transparent')
+        btns.pack(fill='x', padx=22, pady=(14, 20))
+        ctk.CTkButton(btns, text='Save', height=36, corner_radius=10, font=app.f_bold, fg_color=th.ACCENT,
+                      hover_color=th.ACCENT_HOVER, text_color=th.ACCENT_TEXT, command=self._ok).pack(side='right')
+        ctk.CTkButton(btns, text='Cancel', height=36, corner_radius=10, font=app.f_bold, fg_color=th.PANEL3,
+                      hover_color=th.BORDER, text_color=th.TEXT, command=self._cancel).pack(side='right', padx=(0, 8))
+
+    def _browse(self):
+        from tkinter import filedialog
+        d = filedialog.askdirectory(parent=self, title='Where should the backups go?',
+                                    initialdir=self.v_local.get() or str(Path.home()))
+        if d:
+            self.v_local.set(d)
+
+    def _ok(self):
+        a = self.app
+        try:
+            hh, mm = [int(x) for x in self.v_at.get().strip().split(':')]
+            assert 0 <= hh < 24 and 0 <= mm < 60
+            hours = max(1, int(self.v_hours.get()))
+            keep = max(1, int(self.v_keep.get()))
+        except (ValueError, AssertionError):
+            a.toast('Check the times', 'Time like 03:00, hours and copies as whole numbers.', 'error')
+            return
+        name = self.v_name.get().strip()
+        remote = core.norm_remote(self.v_remote.get().strip() or '/')
+        local = self.v_local.get().strip()
+        if not name or not local:
+            a.toast('Missing details', 'Give the backup a name and a PC folder.', 'error')
+            return
+        if any(j is not self.job and j['name'] == name for j in a._backup_jobs()):
+            a.toast('Name taken', 'Another backup already uses that name.', 'error')
+            return
+        mode = 'hours' if self.v_mode.get().startswith('Every') else 'daily'
+        changed_when = (mode != self.job.get('mode') or f'{hh:02d}:{mm:02d}' != self.job.get('at')
+                        or hours != self.job.get('hours'))
+        self.result = {'name': name, 'site': self.v_site.get(), 'remote': remote, 'local': local, 'mode': mode,
+                       'at': f'{hh:02d}:{mm:02d}', 'hours': hours, 'keep': keep, 'enabled': bool(self.v_on.get()),
+                       'windows_task': bool(self.v_task.get())}
+        if changed_when and not self.job.get('last_run'):
+            self.result['last_run'] = 0
+        self.destroy()
 
 
 ADOPTED = ''

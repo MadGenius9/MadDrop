@@ -393,6 +393,27 @@ def make_glyph(name: str, color: str, size: int = 18) -> Image.Image:
     elif name == 'lock':
         d.rounded_rectangle([5 * u, 10.5 * u, 19 * u, 20.5 * u], radius=2 * u, outline=col, width=w)
         d.arc([8 * u, 3.5 * u, 16 * u, 14 * u], start=180, end=360, fill=col, width=w)
+    elif name == 'star':
+        pts = []
+        import math
+        for i in range(10):
+            r = 9 if i % 2 == 0 else 4
+            a = -math.pi / 2 + i * math.pi / 5
+            pts.append((12 + r * math.cos(a), 12.5 + r * math.sin(a)))
+        line(pts + [pts[0]], width=int(1.7 * u))
+    elif name == 'compare':
+        d.rounded_rectangle([3 * u, 5 * u, 10.5 * u, 19 * u], radius=1.5 * u, outline=col, width=w)
+        d.rounded_rectangle([13.5 * u, 5 * u, 21 * u, 19 * u], radius=1.5 * u, outline=col, width=w)
+        line([(5.5, 9), (8, 9)], width=w)
+        line([(16, 9), (18.5, 9)], width=w)
+        line([(16, 13), (18.5, 13)], width=w)
+    elif name == 'clock':
+        d.ellipse([3 * u, 3 * u, 21 * u, 21 * u], outline=col, width=w)
+        line([(12, 7), (12, 12), (15.5, 14)], width=w)
+    elif name == 'log':
+        d.rounded_rectangle([4 * u, 3 * u, 20 * u, 21 * u], radius=2 * u, outline=col, width=w)
+        for y in (8, 12, 16):
+            line([(7.5, y), (16.5, y)], width=int(1.6 * u))
     elif name == 'bolt':
         d.polygon([(13.5 * u, 2.5 * u), (5.5 * u, 13.5 * u), (11.5 * u, 13.5 * u), (10 * u, 21.5 * u),
                    (18.5 * u, 10 * u), (12.5 * u, 10 * u)], fill=col)

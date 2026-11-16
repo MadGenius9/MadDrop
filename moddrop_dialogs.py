@@ -367,6 +367,8 @@ class SiteManagerDialog(BigDialog):
         old = self.store.get(self.sel) if self.sel else {}
         if old.get('preset') in core.PRESETS and self.sel == name:
             prof['preset'] = old['preset']
+        if old.get('key_file'):
+            prof['key_file'] = old['key_file']   # set from the Connect window; keep it when editing here
         return name, prof
 
     def save(self, quiet: bool = False) -> Optional[str]:

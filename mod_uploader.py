@@ -8,6 +8,9 @@ def _main():
         moddrop_theme.save_assets(sys.argv[2])
         print('icons written to', sys.argv[2])
         return
+    if len(sys.argv) >= 3 and sys.argv[1] == '--backup':
+        import mad_backup
+        sys.exit(mad_backup.cli(sys.argv[2]))
     if len(sys.argv) >= 8 and sys.argv[1] == '--selftest':
         import mod_core
         sys.exit(mod_core.selftest(sys.argv[2:]))
