@@ -58,7 +58,9 @@ Choose one of two ways.
   1. Push this folder to a repository named `MadDrop` under your account (`MadGenius9/MadDrop`).
   2. Every push builds `MadDrop-Windows.zip`. Find it under *Actions*, then the latest run, then
      *Artifacts*.
-  3. To publish an update that MadDrop finds by itself:
+  3. To publish an update that MadDrop finds by itself, raise `APP_VERSION` in `mod_core.py` (for
+     example to `3.2`) and push to main. The build publishes it as Release `v3.2` automatically.
+     Pushing a tag also works:
      1. Raise `APP_VERSION` in `mod_core.py`, for example to `3.2`.
      2. Commit and push.
      3. Create a tag such as `v3.2` and push it: `git tag v3.2 && git push --tags`.
