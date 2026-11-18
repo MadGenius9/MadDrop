@@ -3280,7 +3280,8 @@ class ProfileStore:
             pass
 
     def save(self):
-        tmp = str(self.path) + '.tmp'
+        # own temp name per process: the window and a scheduled backup may save at the same time
+        tmp = f'{self.path}.{os.getpid()}.tmp'
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(self.data, fh, indent=2)
         os.replace(tmp, self.path)

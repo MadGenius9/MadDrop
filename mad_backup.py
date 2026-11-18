@@ -2,7 +2,9 @@
 
 Each run downloads the server folder into a new dated snapshot folder:
     <PC folder>/<job name>_<YYYY-MM-DD_HHMM>/
-and the oldest snapshots beyond `keep` are deleted. Jobs live in the settings
+and the oldest snapshots beyond `keep` are deleted. A run first downloads into
+<name>_<stamp>.partial and renames it only when it is complete, so a run cut short (PC asleep,
+MadDrop closed) never counts as a snapshot and never pushes a good one out. Jobs live in the settings
 (store.data['settings']['backups']) and run while MadDrop is open; with the Windows Task
 Scheduler option they also run when it is closed (MadDrop.exe --backup "<job name>")."""
 from __future__ import annotations
@@ -22,6 +24,9 @@ import mod_core as core
 
 STAMP = '%Y-%m-%d_%H%M'
 TASK_PREFIX = 'MadDrop backup - '
+PARTIAL = '.partial'
+STALE_PARTIAL = 24 * 3600     # a .partial folder untouched this long is from a run that died
+VANISH_CHECKS = 200           # failed files checked for "deleted on the server meanwhile"
 
 
 def new_job(name: str, site: str, remote: str, local: str) -> dict:
@@ -82,30 +87,95 @@ def prune(job: dict) -> int:
     return gone
 
 
+def clean_stale_partials(job: dict) -> int:
+    """Remove .partial folders left by runs that died (not touched for a day: a run that is
+    still going - the window and the Task Scheduler may both run a job - is left alone)."""
+    base = Path(job['local'])
+    prefix = safe_name(job['name']) + '_'
+    if not base.is_dir():
+        return 0
+    gone = 0
+    for p in base.iterdir():
+        try:
+            if (p.is_dir() and p.name.startswith(prefix) and p.name.endswith(PARTIAL)
+                    and time.time() - p.stat().st_mtime > STALE_PARTIAL):
+                shutil.rmtree(p, ignore_errors=True)
+                gone += 1
+        except OSError:
+            continue
+    return gone
+
+
+def _vanished(conn: core.ConnectionSettings, res) -> List[str]:
+    """Of the files that failed, which are simply gone from the server now (a log rotated, a
+    temp file deleted while the backup ran)? Those are not a reason to throw the backup away."""
+    tasks = list(getattr(res, 'failed_tasks', []))[:VANISH_CHECKS]
+    if not tasks:
+        return []
+    out = []
+    listings = {}
+    r = core.make_remote(conn)
+    try:
+        r.connect()
+        for t in tasks:
+            # gone = missing from its folder's listing (a failed stat() can also mean "no permission")
+            d, name = t.remote.rsplit('/', 1)
+            d = d or '/'
+            if d not in listings:
+                try:
+                    listings[d] = {e.name for e in r.listdir(d)}
+                except Exception:
+                    listings[d] = None
+            if listings[d] is not None and name not in listings[d]:
+                out.append(t.rel)
+    except Exception:
+        return []
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
+    return out
+
+
 def run_backup(job: dict, conn: core.ConnectionSettings, rep: core.Reporter,
                cancel: Optional[threading.Event] = None, workers: int = 4) -> Tuple[bool, str]:
     """Download job['remote'] into a new snapshot folder. Returns (ok, one-line result)."""
     base = Path(job['local'])
     base.mkdir(parents=True, exist_ok=True)
+    clean_stale_partials(job)
     snap = base / f"{safe_name(job['name'])}_{datetime.now().strftime(STAMP)}"
     n = 1
-    while snap.exists():
+    while snap.exists() or Path(str(snap) + PARTIAL).exists():
         n += 1
         snap = base / f"{safe_name(job['name'])}_{datetime.now().strftime(STAMP)}-{n}"
-    snap.mkdir()
+    work = Path(str(snap) + PARTIAL)
+    work.mkdir()
     dl = core.Downloader(lambda: core.make_remote(conn), rep, cancel or threading.Event(), workers=workers,
                          retries=6, conflict_mode='overwrite', host_desc=(conn.host, conn.port, conn.protocol))
-    res = dl.run([(core.norm_remote(job['remote']), None, 0)], str(snap))   # file or folder
+    res = dl.run([(core.norm_remote(job['remote']), None, 0)], str(work))   # file or folder
     if res.cancelled:
-        shutil.rmtree(snap, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
         return False, 'Cancelled'
-    if res.failed:
+    gone = _vanished(conn, res) if res.failed and not res.stopped_early else []
+    problems = [f for f in res.failed if f[0] not in gone]
+    if problems:
         # an incomplete copy is not a backup: remove it so it never pushes a good one out
-        shutil.rmtree(snap, ignore_errors=True)
-        return False, f'{res.summary()} - first problem: {res.failed[0][0]}: {res.failed[0][1]}'
+        shutil.rmtree(work, ignore_errors=True)
+        return False, f'{res.summary()} - first problem: {problems[0][0]}: {problems[0][1]}'
+    try:
+        os.replace(work, snap)
+    except OSError as e:
+        shutil.rmtree(work, ignore_errors=True)
+        return False, f'Could not finish the snapshot folder {snap.name}: {e}'
     pruned = prune(job)
     extra = f', removed {pruned} old snapshot(s)' if pruned else ''
-    return True, f'{res.summary()} into {snap.name}{extra}'
+    if gone:
+        rep.log(f'Deleted on the server during the backup (left out): {", ".join(gone[:10])}'
+                f'{" …" if len(gone) > 10 else ""}')
+        extra += f'; {len(gone)} file(s) were deleted on the server during the backup and are not in it'
+    summary = f'{len(res.downloaded)} downloaded' if gone else res.summary()
+    return True, f'{summary} into {snap.name}{extra}'
 
 
 # ------------------------------------------------------------------ Windows Task Scheduler
@@ -181,10 +251,23 @@ def cli(name: str) -> int:
         except Exception as e:
             msg = core.friendly_error(e, conn.host, conn.port, conn.protocol)
         fh.write(('OK: ' if ok else 'FAILED: ') + msg + '\n')
-        job['last_run'] = int(time.time())
-        job['last_result'] = ('OK: ' if ok else 'FAILED: ') + msg
-        try:
-            store.save()
-        except OSError:
-            pass
+        _record_result(job, ok, msg)
         return 0 if ok else 1
+
+
+def _record_result(job: dict, ok: bool, msg: str, store_path: Optional[Path] = None):
+    """Save this job's last run. The settings are read again first: a backup can run for hours,
+    and saving the copy loaded at the start would undo whatever was changed in the window
+    meanwhile (new sites, passwords, other jobs)."""
+    import mod_sites
+    try:
+        store = mod_sites.SiteStore(store_path)
+        jobs = (store.data.get('settings') or {}).get('backups') or []
+        cur = next((j for j in jobs if j.get('id') == job.get('id')), None)
+        if cur is None:
+            return          # the job was deleted meanwhile
+        cur['last_run'] = int(time.time())
+        cur['last_result'] = ('OK: ' if ok else 'FAILED: ') + msg
+        store.save()
+    except OSError:
+        pass

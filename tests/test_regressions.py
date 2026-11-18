@@ -22,6 +22,9 @@ from pyftpdlib.servers import ThreadedFTPServer     # noqa: E402
 
 import mod_core as core                             # noqa: E402
 import mod_sync as sy                               # noqa: E402
+import mad_backup as mb                             # noqa: E402
+import mod_sites                                    # noqa: E402
+from pathlib import Path                            # noqa: E402
 
 results = []
 
@@ -443,6 +446,78 @@ eng.scan_finished = True
 eng._execute(None, r10)
 check('a task left in the queue at the end is reported as failed, not dropped',
       [f[0] for f in r10.failed] == ['Race/race0.xml'], r10.failed)
+
+# ------------------------------------------------------------- 11. scheduled backups
+bdir = os.path.join(D, 'backups')
+job = mb.new_job('srv', 'site', '/Live', bdir)
+job['keep'] = 2
+put(srv_path('Live', 'cfg.xml'), b'cfg')
+put(srv_path('Live', 'logs', 'rotated.log'), b'old log')
+os.makedirs(bdir, exist_ok=True)
+for stamp in ('2026-01-01_0300', '2026-01-02_0300'):
+    put(os.path.join(bdir, f'srv_{stamp}', 'cfg.xml'), b'good')
+# a run that died half-way (PC asleep) - an hour ago, and one from two days ago
+os.makedirs(os.path.join(bdir, 'srv_2026-01-03_0300.partial'))
+os.makedirs(os.path.join(bdir, 'srv_2025-12-30_0300.partial'))
+os.utime(os.path.join(bdir, 'srv_2025-12-30_0300.partial'), (time.time() - 3 * 86400,) * 2)
+check('backups: a .partial folder is not counted as a snapshot',
+      [p.name for p in mb.snapshots(job)] == ['srv_2026-01-01_0300', 'srv_2026-01-02_0300'])
+
+
+class Rotating(core.FtpRemote):
+    """The server rotates its log while the backup runs: listed, then gone before RETR."""
+    def download(self, remote, local, *a, **k):
+        if remote.endswith('rotated.log') and os.path.exists(srv_path('Live', 'logs', 'rotated.log')):
+            os.remove(srv_path('Live', 'logs', 'rotated.log'))
+        return super().download(remote, local, *a, **k)
+
+
+real_make = core.make_remote
+core.make_remote = lambda s: Rotating(s) if s.protocol == 'FTP' else real_make(s)
+try:
+    ok, msg = mb.run_backup(job, S, Logs(), workers=2)
+finally:
+    core.make_remote = real_make
+names = sorted(os.listdir(bdir))
+check('backups: a file deleted on the server mid-backup does not throw the backup away',
+      ok and 'deleted on the server' in msg, msg)
+newest = [n for n in names if not n.endswith('.partial')][-1]
+check('backups: the finished snapshot has its real name and the files',
+      read(os.path.join(bdir, newest, 'Live', 'cfg.xml')) == b'cfg', names)
+check('backups: keep=2 counts only finished snapshots', len([n for n in names if not n.endswith('.partial')]) == 2,
+      names)
+check('backups: a stale .partial (2 days) is cleaned up, a recent one (maybe still running) is not',
+      'srv_2025-12-30_0300.partial' not in names and 'srv_2026-01-03_0300.partial' in names, names)
+
+
+class Denied(core.FtpRemote):
+    def download(self, remote, local, *a, **k):
+        if remote.endswith('cfg.xml'):
+            raise ftplib.error_perm('550 Permission denied.')
+        return super().download(remote, local, *a, **k)
+
+
+before = sorted(os.listdir(bdir))
+core.make_remote = lambda s: Denied(s) if s.protocol == 'FTP' else real_make(s)
+try:
+    ok, msg = mb.run_backup(job, S, Logs(), workers=2)
+finally:
+    core.make_remote = real_make
+check('backups: a real failure still discards the incomplete copy, leaving nothing behind',
+      not ok and sorted(os.listdir(bdir)) == before, (msg, sorted(os.listdir(bdir))))
+
+spath = Path(D) / 'settings.json'
+st = mod_sites.SiteStore(spath)
+st.data.setdefault('settings', {})['backups'] = [dict(job)]
+st.save()
+other = mod_sites.SiteStore(spath)            # the window, while the backup runs
+other.data['profiles']['New site'] = {'host': 'example'}
+other.save()
+mb._record_result(job, True, 'all good', spath)
+after = mod_sites.SiteStore(spath).data
+check('backups: saving the result keeps a site added in the window meanwhile',
+      'New site' in after['profiles'] and after['settings']['backups'][0]['last_result'] == 'OK: all good',
+      list(after['profiles']))
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)

@@ -24,6 +24,13 @@ python tests/test_engine.py 127.0.0.1 mdtest mdpass123 2222 2121 2990 path/to/ss
 xvfb-run python tests/gui_smoke.py
 ```
 
+`gui_extras.py` (compare, bookmarks, log viewer, scheduled backups) reads the SSH key for its
+backup checks from `MADDROP_TEST_KEY`:
+
+```
+MADDROP_TEST_KEY=path/to/ssh_private_key xvfb-run python tests/gui_extras.py
+```
+
 `test_engine.py` checks the following:
 
 - trust on first use and changed-key refusal (SFTP + FTPS)
