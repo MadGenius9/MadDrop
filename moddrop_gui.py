@@ -54,7 +54,8 @@ CONFLICT_LABELS = {'Always ask': 'ask', 'Overwrite': 'overwrite', 'Skip': 'skip'
 CONFLICT_NAMES = {v: k for k, v in CONFLICT_LABELS.items()}
 DEFAULT_SETTINGS = {'appearance': 'dark', 'game_mods': False, 'reopen_last': False, 'workers': core.DEFAULT_WORKERS,
                     'skip_junk': True, 'conflict': 'ask', 'up_limit_kb': 0, 'down_limit_kb': 0,
-                    'check_updates': True, 'skip_version': '', 'editor': '', 'split_x': 0.5, 'split_y': 0}
+                    'check_updates': True, 'skip_version': '', 'editor': '', 'split_x': 0.5, 'split_y': 0,
+                    'safe_overwrite': False}
 EDITOR_CHOICES = {'Best text editor (Notepad++ / VS Code / Notepad)': '', 'Windows default program': 'windows',
                   'Notepad': 'notepad.exe'}
 
@@ -808,6 +809,16 @@ class SettingsDialog(Dialog):
                                                button_hover_color=th.BORDER, text_color=th.TEXT, font=app.f_base,
                                                command=lambda v: app.on_settings_changed())
         self.conflict_menu.pack(side='right')
+        self.v_safe = tk.BooleanVar(value=bool(app.settings.get('safe_overwrite', False)))
+        ctk.CTkSwitch(body, text='Safe overwrite (slower)', variable=self.v_safe, font=app.f_base,
+                      progress_color=th.ACCENT, text_color=th.TEXT,
+                      command=self._safe_toggled).pack(anchor='w', pady=(14, 0))
+        ctk.CTkLabel(body, text='Uploads each file under a temporary name and swaps it in once it is complete, so '
+                                'a cancel or a dropped connection never leaves the server without the old file '
+                                '(for example serverconfig.xml). Costs about two extra steps per file that already '
+                                'exists, so big uploads to a far-away server take longer.',
+                     font=app.f_small, wraplength=350, justify='left', text_color=th.MUTED,
+                     anchor='w').pack(fill='x', padx=48)
 
         section('APPEARANCE')
         seg = Segmented(body, app, ['Dark', 'Light'], height=36, width=150, command=lambda v: app.set_appearance(v.lower()))
@@ -915,6 +926,10 @@ class SettingsDialog(Dialog):
             self.v_editor.set(os.path.basename(path))
         else:
             self.app.settings['editor'] = EDITOR_CHOICES.get(label, self.app.settings.get('editor', ''))
+        self.app._save_settings()
+
+    def _safe_toggled(self):
+        self.app.settings['safe_overwrite'] = bool(self.v_safe.get())
         self.app._save_settings()
 
     def _check_toggled(self):
@@ -2369,13 +2384,14 @@ class App(*_BASES):
         rep = UiReporter(self)
         cancel = self.cancel_event
         w, junk = int(self.v_workers.get()), bool(self.v_junk.get())
+        safe = self._safe_overwrite()
         kind = 'Upload' if job['kind'] == 'upload' else 'Download'
         dest = job['dest']
 
         def work():
             try:
                 res = mt.run_job(job, lambda: core.make_remote(conn), rep, cancel, workers=w, skip_junk=junk,
-                                 host_desc=(conn.host, conn.port, conn.protocol), retries=6)
+                                 host_desc=(conn.host, conn.port, conn.protocol), retries=6, safe_overwrite=safe)
                 self.post(lambda: (self._finish_batch(kind, res, None, dest), self.local_refresh()))
             except Exception as e:
                 msg = core.friendly_error(e, conn.host, conn.port, conn.protocol)
@@ -2403,6 +2419,9 @@ class App(*_BASES):
                     if cancel.is_set():
                         return ('cancel', False)
         return cb
+
+    def _safe_overwrite(self) -> bool:
+        return bool(self.settings.get('safe_overwrite', False))
 
     def _engine_opts(self, cancel) -> dict:
         return dict(workers=int(self.v_workers.get()), skip_junk=bool(self.v_junk.get()), retries=6,
@@ -2479,6 +2498,7 @@ class App(*_BASES):
         cancel = self.cancel_event
         opts = self._engine_opts(cancel)
         sess = self.sess
+        safe = self._safe_overwrite()
         self._job_start('upload', list(paths), dest)
 
         def confirm_delete(items):
@@ -2503,7 +2523,8 @@ class App(*_BASES):
         def work():
             try:
                 up = core.Uploader(lambda: core.make_remote(s), rep, cancel, sync=sync, delete_extra=delete_extra,
-                                   confirm_delete=confirm_delete, host_desc=(s.host, s.port, s.protocol), **opts)
+                                   confirm_delete=confirm_delete, host_desc=(s.host, s.port, s.protocol),
+                                   safe_overwrite=safe, **opts)
                 res = up.run(paths, dest)
                 self.post(lambda: self._finish_batch('Upload', res, up, dest))
             except Exception as e:
@@ -2713,12 +2734,13 @@ class App(*_BASES):
         rep = UiReporter(self)
         cancel = self.cancel_event
         w = int(self.v_workers.get())
+        safe = self._safe_overwrite()
         self.transfers.log(f'Sync: {local} ↔ {remote} ({sum(1 for i in todo if i.checked)} change(s))')
 
         def work():
             try:
                 res = sy.apply(todo, local, remote, lambda: core.make_remote(s), rep, cancel, workers=w,
-                               host_desc=(s.host, s.port, s.protocol), retries=6)
+                               host_desc=(s.host, s.port, s.protocol), retries=6, safe_overwrite=safe)
                 self.post(lambda: self._finish_sync(res))
             except Exception as e:
                 msg = core.friendly_error(e, s.host, s.port, s.protocol)
@@ -2754,6 +2776,7 @@ class App(*_BASES):
             rep = UiReporter(self, src)
             cancel = src.cancel_event
             opts = self._engine_opts(cancel)
+            safe = self._safe_overwrite()
             s, d = src.conn, dst.conn
             dest_dir = dst.remote_path
             src.job_id = None
@@ -2768,7 +2791,7 @@ class App(*_BASES):
                     self.post(lambda: self._finish_batch('Download', r1, dl, tmp), src)
                     return
                 up = core.Uploader(lambda: core.make_remote(d), rep, cancel, host_desc=(d.host, d.port, d.protocol),
-                                   **opts)
+                                   safe_overwrite=safe, **opts)
                 r2 = up.run([os.path.join(tmp, n) for n in sorted(os.listdir(tmp))], dest_dir)
 
                 def fin():

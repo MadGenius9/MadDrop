@@ -335,7 +335,7 @@ def _stamp_downloads(tasks: List['core.DownTask'], make_remote: Callable[[], cor
 def apply(items: List[SyncItem], local_root: str, remote_root: str, make_remote: Callable[[], core.Remote],
           reporter: Optional[core.Reporter] = None, cancel: Optional[threading.Event] = None,
           workers: int = core.DEFAULT_WORKERS, host_desc=('', 0, ''), retries: int = 3,
-          retry_delay: float = 1.0) -> SyncSummary:
+          retry_delay: float = 1.0, safe_overwrite: bool = False) -> SyncSummary:
     """Do the ticked items. Order: deletions, then downloads, then uploads."""
     rep = reporter or core.Reporter()
     cancel = cancel or threading.Event()
@@ -415,7 +415,7 @@ def apply(items: List[SyncItem], local_root: str, remote_root: str, make_remote:
             plan.total_bytes += st.st_size
         plan.dirs = sorted(dirs, key=lambda d: (d.count('/'), d))
         eng = core.Uploader(make_remote, rep, cancel, retries=retries, retry_delay=retry_delay,
-                            host_desc=host_desc, workers=workers, skip_junk=False)
+                            host_desc=host_desc, workers=workers, skip_junk=False, safe_overwrite=safe_overwrite)
         r = eng.run_plan(plan, remote_root)
         out.uploaded += len(r.uploaded)
         out.skipped += len(r.skipped)

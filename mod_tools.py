@@ -102,12 +102,13 @@ class JobStore:
 
 def run_job(job: dict, make_remote: Callable[[], core.Remote], reporter: Optional[core.Reporter] = None,
             cancel: Optional[threading.Event] = None, workers: int = core.DEFAULT_WORKERS,
-            skip_junk: bool = True, host_desc=('', 0, ''), retries: int = 6, retry_delay: float = 1.0):
+            skip_junk: bool = True, host_desc=('', 0, ''), retries: int = 6, retry_delay: float = 1.0,
+            safe_overwrite: bool = False):
     """Run a stored job again. Files that are already complete are skipped; a half-sent upload or
     half-fetched '.part' is continued where it stopped. Returns the engine's Result / DownResult."""
     if job['kind'] == 'upload':
         eng = core.Uploader(make_remote, reporter, cancel, retries=retries, retry_delay=retry_delay,
-                            host_desc=host_desc, workers=workers, skip_junk=skip_junk)
+                            host_desc=host_desc, workers=workers, skip_junk=skip_junk, safe_overwrite=safe_overwrite)
         eng.resume = True
         return eng.run(list(job['items']), job['dest'])
     eng = core.Downloader(make_remote, reporter, cancel, retries=retries, retry_delay=retry_delay,

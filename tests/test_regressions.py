@@ -519,6 +519,63 @@ check('backups: saving the result keeps a site added in the window meanwhile',
       'New site' in after['profiles'] and after['settings']['backups'][0]['last_result'] == 'OK: all good',
       list(after['profiles']))
 
+# ------------------------------------------------------------- 12. safe overwrite (setting)
+big12 = os.urandom(3_000_000)
+pc12 = os.path.join(D, 'pc12', 'Safe')
+put(os.path.join(pc12, 'serverconfig.xml'), big12, 1_600_000_000)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+core._FtpLog.putline = _count_putline
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=1).run([pc12], '/')
+check('safe overwrite off (default): no rename steps', 'RNFR' not in cmds and read(srv_path('Safe', 'serverconfig.xml')) == big12)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite on: the new file replaces the old one, no temporary file left',
+      read(srv_path('Safe', 'serverconfig.xml')) == big12 and os.listdir(srv_path('Safe')) == ['serverconfig.xml']
+      and cmds.count('RNFR') == 1, os.listdir(srv_path('Safe')))
+check('safe overwrite on: the file keeps its date',
+      int(os.path.getmtime(srv_path('Safe', 'serverconfig.xml'))) == 1_600_000_000)
+core._FtpLog.putline = _orig_putline
+
+# cancel half-way through: the old file must still be there, whole
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+cancel12 = threading.Event()
+
+
+class CancelHalfway(core.Reporter):
+    def file_progress(self, name, done, total):
+        if 0 < done < total and done > total // 3:
+            cancel12.set()
+
+
+core.Uploader(lambda: core.make_remote(S), CancelHalfway(), cancel12, workers=1, safe_overwrite=True).run([pc12], '/')
+time.sleep(0.5)
+check('safe overwrite: a cancel half-way leaves the old file untouched and no temporary file',
+      cancel12.is_set() and read(srv_path('Safe', 'serverconfig.xml')) == b'OLD CONFIG'
+      and os.listdir(srv_path('Safe')) == ['serverconfig.xml'], os.listdir(srv_path('Safe')))
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+cancel12.clear()
+core.Uploader(lambda: core.make_remote(S), CancelHalfway(), cancel12, workers=1).run([pc12], '/')
+time.sleep(0.5)
+check('(without it, the same cancel leaves the server with no config at all)',
+      not os.path.exists(srv_path('Safe', 'serverconfig.xml')) or read(srv_path('Safe', 'serverconfig.xml')) != b'OLD CONFIG')
+
+
+class NoRenameOver(core.FtpRemote):
+    """Like IIS / FileZilla Server: RNTO onto an existing file is refused."""
+    def rename(self, old, new):
+        if os.path.exists(srv_path(*new.strip('/').split('/'))):
+            raise ftplib.error_perm('553 File exists.')
+        return super().rename(old, new)
+
+
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+res = core.Uploader(lambda: NoRenameOver(S), Logs(), workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite works on servers that refuse to rename over a file',
+      not res.failed and read(srv_path('Safe', 'serverconfig.xml')) == big12
+      and os.listdir(srv_path('Safe')) == ['serverconfig.xml'], (res.failed, os.listdir(srv_path('Safe'))))
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')

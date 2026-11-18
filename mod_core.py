@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+import dataclasses
 import codecs
 import errno
 import hashlib
@@ -48,6 +49,7 @@ DEFAULT_PORTS = {'SFTP': 22, 'FTP': 21, 'FTPS': 21}
 PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
 SFTP_RESUME_BACK = 524288
+SAFE_SUFFIX = '.maddrop-part'   # temporary upload name with "safe overwrite" (.<name>.maddrop-part)
 RESUME_CHECK = 65536   # bytes compared before continuing a file the server already has part of
 IGNORED_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store'}
 JUNK_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store', '.git', '.svn', '__pycache__',
@@ -492,6 +494,22 @@ class Remote:
     def remove(self, path: str): raise NotImplementedError
     def rmdir(self, path: str): raise NotImplementedError
     def rename(self, old: str, new: str): raise NotImplementedError
+
+    def replace(self, src: str, dst: str):
+        """Rename src to dst, replacing dst if it exists. Servers whose rename refuses an existing
+        target (IIS, FileZilla Server) get DELE dst + rename - the old file is only removed once
+        the new one is complete on the server."""
+        try:
+            self.rename(src, dst)
+            return
+        except CancelledError:
+            raise
+        except Exception as first:
+            try:
+                self.remove(dst)
+            except Exception:
+                raise first
+        self.rename(src, dst)
     def set_mtime(self, path: str, mtime: int): raise NotImplementedError
     def chmod(self, path: str, mode: int): raise NotImplementedError
 
@@ -1439,6 +1457,14 @@ class SftpRemote(Remote):
     def remove(self, path):
         self.sftp.remove(norm_remote(path))
 
+    def replace(self, src, dst):
+        try:
+            self.sftp.posix_rename(norm_remote(src), norm_remote(dst))   # OpenSSH: atomic overwrite
+            return
+        except IOError:
+            pass
+        super().replace(src, dst)
+
     def rmdir(self, path):
         self.sftp.rmdir(norm_remote(path))
 
@@ -2266,9 +2292,14 @@ class Uploader(_Engine):
                  confirm_delete: Optional[Callable[[List[Tuple[str, bool]]], bool]] = None, retries: int = 3,
                  retry_delay: float = 1.0, host_desc: Tuple[str, int, str] = ('', 0, ''),
                  workers: int = DEFAULT_WORKERS, skip_junk: bool = True, conflict_mode: str = 'overwrite',
-                 on_conflict: Optional[Callable[['Conflict'], Tuple[str, bool]]] = None):
+                 on_conflict: Optional[Callable[['Conflict'], Tuple[str, bool]]] = None,
+                 safe_overwrite: bool = False):
         super().__init__(make_remote_fn, reporter, cancel, retries, retry_delay, host_desc, workers, skip_junk,
                          False, conflict_mode, on_conflict)
+        # Safe overwrite: send each file under a temporary name and swap it in when complete, so a
+        # cancel or a dropped link never leaves the server without the old file (slower: about two
+        # more round trips per file that may already exist).
+        self.safe_overwrite = safe_overwrite
         self.sync = sync
         self.delete_extra = delete_extra
         self.confirm_delete = confirm_delete
@@ -2414,6 +2445,18 @@ class Uploader(_Engine):
             if created:
                 with self._list_lk:
                     self._listing_cache[d] = {}
+
+    def _upload_target(self, t: FileTask) -> str:
+        """Where the bytes go: t.remote, or with safe overwrite a temporary name next to it - unless
+        the folder's listing (already fetched) shows there is no file there to protect."""
+        if not self.safe_overwrite:
+            return t.remote
+        d, name = posixpath.split(t.remote)
+        with self._list_lk:
+            listing = self._listing_cache.get(d)
+        if listing is not None and name not in listing:
+            return t.remote
+        return rjoin(d, f'.{name}{SAFE_SUFFIX}')
 
     def _lists_folders(self) -> bool:
         """Will files be checked against the server's folder listings in this run?"""
@@ -2589,12 +2632,17 @@ class Uploader(_Engine):
                 retry = tries[0] > 0 and reached[0]
                 tries[0] += 1
                 started[0] = True
+                dest = target[0]
                 if retry or self.resume:
-                    conn.remote.upload(t.local, t.remote, progress, self.cancel, resume=True,
+                    conn.remote.upload(t.local, dest, progress, self.cancel, resume=True,
                                        allow_complete=retry)
                 else:
-                    conn.remote.upload(t.local, t.remote, progress, self.cancel)
+                    conn.remote.upload(t.local, dest, progress, self.cancel)
+                if dest != t.remote:
+                    # complete on the server: only now does it replace the old file
+                    conn.remote.replace(dest, t.remote)
                 self._finish_file(conn, t)
+            target = [self._upload_target(t)]
             self.rep.log(f'Uploading {t.rel} ({human_size(t.size)})')
             self.rep.file_event(t.rel, 'start', t.size)
             conn.retry('Upload ' + t.rel, do_upload)
@@ -2607,8 +2655,10 @@ class Uploader(_Engine):
             self._defer(t)
         except CancelledError:
             if started[0]:
+                # with safe overwrite only the temporary copy is cleaned up - the old file stays
+                part = t if target[0] == t.remote else dataclasses.replace(t, remote=target[0])
                 with self.lk:
-                    self._partials.append(t)
+                    self._partials.append(part)
             raise
         except Exception as e:
             if is_fatal_connect_error(e):
