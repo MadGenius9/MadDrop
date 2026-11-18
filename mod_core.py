@@ -50,6 +50,7 @@ PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
 SFTP_RESUME_BACK = 524288
 SAFE_SUFFIX = '.maddrop-part'   # temporary upload name with "safe overwrite" (.<name>.maddrop-part)
+SAFE_OLD_SUFFIX = '.maddrop-old'  # the old file, set aside while the new one is moved in
 RESUME_CHECK = 65536   # bytes compared before continuing a file the server already has part of
 IGNORED_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store'}
 JUNK_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store', '.git', '.svn', '__pycache__',
@@ -495,21 +496,50 @@ class Remote:
     def rmdir(self, path: str): raise NotImplementedError
     def rename(self, old: str, new: str): raise NotImplementedError
 
-    def replace(self, src: str, dst: str):
-        """Rename src to dst, replacing dst if it exists. Servers whose rename refuses an existing
-        target (IIS, FileZilla Server) get DELE dst + rename - the old file is only removed once
-        the new one is complete on the server."""
+    def replace(self, src: str, dst: str, backup: Optional[str] = None):
+        """Rename src to dst, replacing dst if it exists, without ever leaving dst's name empty
+        while the old file is gone. Servers whose rename refuses an existing target (IIS,
+        FileZilla Server): dst is first renamed aside to `backup` (never deleted), src is moved
+        in, and only then is the backup removed. If moving src in fails, the backup is renamed
+        back at once; if even that is impossible (the connection died), the backup is still on
+        the server under its own name - Uploader puts it back on a fresh connection."""
         try:
             self.rename(src, dst)
             return
         except CancelledError:
             raise
         except Exception as first:
+            err = first
+        d, name = posixpath.split(dst)
+        backup = backup or rjoin(d, f'.{name}{SAFE_OLD_SUFFIX}')
+        try:
+            self.rename(dst, backup)
+        except CancelledError:
+            raise
+        except Exception:
+            # A backup left by an earlier interrupted swap can block this rename. Only clear it
+            # when dst is really there (so the backup is not the only copy), then try once more.
             try:
-                self.remove(dst)
+                if self.stat(dst) is None or self.stat(backup) is None:
+                    raise err
+                self.remove(backup)
+                self.rename(dst, backup)
+            except CancelledError:
+                raise
             except Exception:
-                raise first
-        self.rename(src, dst)
+                raise err
+        try:
+            self.rename(src, dst)
+        except BaseException:
+            try:
+                self.rename(backup, dst)          # undo: the old file goes back under its name
+            except Exception:
+                pass
+            raise
+        try:
+            self.remove(backup)
+        except Exception:
+            pass
     def set_mtime(self, path: str, mtime: int): raise NotImplementedError
     def chmod(self, path: str, mode: int): raise NotImplementedError
 
@@ -1457,13 +1487,13 @@ class SftpRemote(Remote):
     def remove(self, path):
         self.sftp.remove(norm_remote(path))
 
-    def replace(self, src, dst):
+    def replace(self, src, dst, backup=None):
         try:
             self.sftp.posix_rename(norm_remote(src), norm_remote(dst))   # OpenSSH: atomic overwrite
             return
         except IOError:
             pass
-        super().replace(src, dst)
+        super().replace(src, dst, backup)
 
     def rmdir(self, path):
         self.sftp.rmdir(norm_remote(path))
@@ -2306,6 +2336,7 @@ class Uploader(_Engine):
         self._listing_cache = {}
         self._list_lk = threading.Lock()
         self._list_locks = {}
+        self._swaps = {}          # safe overwrite: target -> (backup, rel) while a swap is under way
         self._made = set()
         self._plan = Plan()
         self.remote_base = '/'
@@ -2446,6 +2477,52 @@ class Uploader(_Engine):
                 with self._list_lk:
                     self._listing_cache[d] = {}
 
+    @staticmethod
+    def _backup_name(remote: str) -> str:
+        d, name = posixpath.split(remote)
+        return rjoin(d, f'.{name}{SAFE_OLD_SUFFIX}')
+
+    def _restore_swaps(self):
+        """After the run: a safe-overwrite swap that was cut off (connection died, retries used
+        up, Cancel) may have left the old file set aside and nothing under the real name. Put the
+        old file back - on a fresh connection, the job's own may be dead."""
+        with self.lk:
+            todo = dict(self._swaps)
+            self._swaps.clear()
+        if not todo:
+            return
+
+        def work():
+            r = None
+            try:
+                r = self.make_remote()
+                r.connect()
+                for target, (backup, rel) in todo.items():
+                    try:
+                        if r.stat(backup) is None:
+                            continue
+                        if r.stat(target) is None:
+                            r.rename(backup, target)
+                            self.rep.log(f'Put the old {rel} back (the new copy did not get into place).')
+                        else:
+                            r.remove(backup)
+                    except Exception as e:
+                        self.rep.log(f'Could not put the old {rel} back: {self._fe(e)} - it is on the server as '
+                                     f'{posixpath.basename(backup)}.')
+            except Exception as e:
+                for target, (backup, rel) in todo.items():
+                    self.rep.log(f'Could not check {rel} ({self._fe(e)}). If it is missing on the server, '
+                                 f'the old copy is {backup}.')
+            finally:
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        th.join(20.0)
+
     def _upload_target(self, t: FileTask) -> str:
         """Where the bytes go: t.remote, or with safe overwrite a temporary name next to it - unless
         the folder's listing (already fetched) shows there is no file there to protect."""
@@ -2567,6 +2644,7 @@ class Uploader(_Engine):
         return res
 
     def _finish(self, allow_delete: bool, res: Result):
+        self._restore_swaps()
         if res.cancelled:
             self._cleanup_partials()
         elif allow_delete and self.sync and self.delete_extra and self._plan.roots and not res.stopped_early:
@@ -2640,7 +2718,18 @@ class Uploader(_Engine):
                     conn.remote.upload(t.local, dest, progress, self.cancel)
                 if dest != t.remote:
                     # complete on the server: only now does it replace the old file
-                    conn.remote.replace(dest, t.remote)
+                    backup = self._backup_name(t.remote)
+                    with self.lk:
+                        self._swaps[t.remote] = (backup, t.rel)
+                    conn.remote.replace(dest, t.remote, backup)
+                    with self.lk:
+                        self._swaps.pop(t.remote, None)
+                    if tries[0] > 1:
+                        # an earlier attempt may have set the old file aside and died
+                        try:
+                            conn.remote.remove(backup)
+                        except Exception:
+                            pass
                 self._finish_file(conn, t)
             target = [self._upload_target(t)]
             self.rep.log(f'Uploading {t.rel} ({human_size(t.size)})')

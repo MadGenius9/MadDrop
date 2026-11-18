@@ -576,6 +576,107 @@ check('safe overwrite works on servers that refuse to rename over a file',
       not res.failed and read(srv_path('Safe', 'serverconfig.xml')) == big12
       and os.listdir(srv_path('Safe')) == ['serverconfig.xml'], (res.failed, os.listdir(srv_path('Safe'))))
 
+# ------------------------------------------------------------- 13. safe overwrite: the swap itself fails
+class SwapDrops(NoRenameOver):
+    """Refuses rename over a file (like IIS), and the connection dies right when the finished
+    temporary file is being moved into place. Nothing else works on this connection after that."""
+    dead = False
+    drops = []
+
+    def connect(self):
+        self.dead = False          # a reconnect gets a working connection again
+        return super().connect()
+
+    def rename(self, old, new):
+        if self.dead:
+            raise ConnectionResetError('connection lost')
+        if old.endswith(core.SAFE_SUFFIX) and not os.path.exists(srv_path(*new.strip('/').split('/'))) \
+                and len(SwapDrops.drops) < SwapDrops.limit:
+            SwapDrops.drops.append(new)
+            self.dead = True
+            raise ConnectionResetError('connection lost')
+        return super().rename(old, new)
+
+    def remove(self, path):
+        if self.dead:
+            raise ConnectionResetError('connection lost')
+        return super().remove(path)
+
+
+def safe_dir():
+    return sorted(os.listdir(srv_path('Safe')))
+
+
+for limit, retries, label in ((1, 0, 'no retries left'), (1, 3, 'with retries')):
+    SwapDrops.drops, SwapDrops.limit = [], limit
+    shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+    put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+    res = core.Uploader(lambda: SwapDrops(S), Logs(), retry_delay=0.1, retries=retries, workers=1,
+                        safe_overwrite=True).run([pc12], '/')
+    cur = read(srv_path('Safe', 'serverconfig.xml')) if os.path.exists(srv_path('Safe', 'serverconfig.xml')) else None
+    if retries == 0:
+        check(f'safe overwrite, swap interrupted ({label}): the old file is still there under its own name',
+              SwapDrops.drops and cur == b'OLD CONFIG' and res.failed, (cur and cur[:12], safe_dir()))
+    else:
+        check(f'safe overwrite, swap interrupted ({label}): the new file ends up in place',
+              SwapDrops.drops and cur == big12 and not res.failed, (cur and cur[:12], safe_dir()))
+    check(f'safe overwrite, swap interrupted ({label}): no leftover backup copy',
+          not any(n.endswith('.maddrop-old') for n in safe_dir()), safe_dir())
+
+
+
+class SwapRefusedOnce(NoRenameOver):
+    """The move into place is refused once (550), the connection stays fine."""
+    hits = []
+
+    def rename(self, old, new):
+        if old.endswith(core.SAFE_SUFFIX) and not SwapRefusedOnce.hits \
+                and not os.path.exists(srv_path(*new.strip('/').split('/'))):
+            SwapRefusedOnce.hits.append(new)
+            raise ftplib.error_perm('550 Rename failed.')
+        return super().rename(old, new)
+
+
+shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+logs13 = Logs()
+res = core.Uploader(lambda: SwapRefusedOnce(S), logs13, retries=0, workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite, move into place refused: the old file is put straight back',
+      SwapRefusedOnce.hits and read(srv_path('Safe', 'serverconfig.xml')) == b'OLD CONFIG' and res.failed
+      and not any(n.endswith('.maddrop-old') for n in safe_dir()), safe_dir())
+
+# Cancel exactly while the swap is under way (old file set aside, connection cut)
+cancel13 = threading.Event()
+
+
+class SwapCancelled(SwapDrops):
+    def rename(self, old, new):
+        if old.endswith(core.SAFE_SUFFIX) and not os.path.exists(srv_path(*new.strip('/').split('/'))):
+            cancel13.set()
+            self.dead = True
+            raise ConnectionResetError('connection cut by Cancel')
+        return super().rename(old, new)
+
+
+SwapDrops.drops, SwapDrops.limit = [], 0
+shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+res = core.Uploader(lambda: SwapCancelled(S), Logs(), cancel13, retries=3, retry_delay=0.1, workers=1,
+                    safe_overwrite=True).run([pc12], '/')
+time.sleep(0.5)
+check('safe overwrite, Cancel during the swap: the old file is back under its name',
+      res.cancelled and read(srv_path('Safe', 'serverconfig.xml')) == b'OLD CONFIG'
+      and not any(n.endswith('.maddrop-old') for n in safe_dir()), safe_dir())
+
+# a backup copy left by an earlier crash is in the way
+shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+put(srv_path('Safe', '.serverconfig.xml.maddrop-old'), b'EVEN OLDER')
+res = core.Uploader(lambda: NoRenameOver(S), Logs(), workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite: a stale backup from an earlier crash does not block it',
+      not res.failed and read(srv_path('Safe', 'serverconfig.xml')) == big12 and safe_dir() == ['serverconfig.xml'],
+      (res.failed, safe_dir()))
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')
