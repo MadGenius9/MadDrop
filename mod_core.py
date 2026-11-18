@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+import errno
 import hashlib
 import collections
 import ftplib
@@ -46,6 +47,7 @@ DEFAULT_PORTS = {'SFTP': 22, 'FTP': 21, 'FTPS': 21}
 PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
 SFTP_RESUME_BACK = 524288
+RESUME_CHECK = 65536   # bytes compared before continuing a file the server already has part of
 IGNORED_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store'}
 JUNK_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store', '.git', '.svn', '__pycache__',
               '.vs'}
@@ -462,6 +464,8 @@ class ConnectionSettings:
 class Remote:
     """Common interface for FTP / FTPS / SFTP. All paths are absolute POSIX paths."""
     preserves_mtime = True
+    # listdir() gives exact (UTC, to the second) modified times
+    listing_mtime_exact = True
 
     def __init__(self, settings: ConnectionSettings):
         self.s = settings
@@ -497,8 +501,36 @@ class Remote:
         raise NotImplementedError
 
     def upload(self, local: str, remote: str, progress: Callable[[int], None],
-               cancel: Optional[threading.Event] = None, resume: bool = False):
+               cancel: Optional[threading.Event] = None, resume: bool = False, allow_complete: bool = True):
+        """resume=True: the server may already hold the start of this file - continue after it,
+        but only once _resume_ok() agrees it really is the start of this file. allow_complete=False:
+        a copy of the full size is not taken as finished (the caller cannot tell it from an old
+        version of the same size) and is sent again."""
         raise NotImplementedError
+
+    def _resume_spans(self, end: int) -> List[Tuple[int, int]]:
+        """Which bytes of the first `end` to compare before resuming: the first and last 64 KB."""
+        spans = [(0, min(end, RESUME_CHECK))]
+        if end > RESUME_CHECK:
+            spans.append((max(RESUME_CHECK, end - RESUME_CHECK), end - max(RESUME_CHECK, end - RESUME_CHECK)))
+        return spans
+
+    def _resume_ok(self, local: str, remote: str, end: int) -> bool:
+        """Do the server's first `end` bytes of `remote` look like the start of `local`? Guards
+        resume against an older, different file under the same name (appending to it would
+        corrupt it; calling it complete would leave the old version on the server)."""
+        try:
+            with open(local, 'rb') as fh:
+                for off, ln in self._resume_spans(end):
+                    fh.seek(off)
+                    if self.read_range(remote, off, ln) != fh.read(ln):
+                        return False
+            return True
+        except CancelledError:
+            raise
+        except Exception as e:
+            self.log(f'Resume: could not compare {remote} ({e}); sending all of it.')
+            return False
 
     def download(self, remote: str, local: str, progress: Callable[[int], None],
                  cancel: Optional[threading.Event] = None,
@@ -683,6 +715,15 @@ class LoggedFTPTLS(_FtpLog, ftplib.FTP_TLS):
         return conn, size
 
 
+def _mtime_unsupported(exc: BaseException) -> bool:
+    """Does this set_mtime error mean the server can't set dates at all (not just this once)?"""
+    if isinstance(exc, ftplib.error_perm):
+        return _reply_code(exc) in ('500', '501', '502', '504')
+    if isinstance(exc, (IOError, OSError)) and not isinstance(exc, (socket.timeout, ConnectionError, EOFError)):
+        return 'unsupported' in str(exc).lower()
+    return False
+
+
 def _reply_code(exc: BaseException) -> str:
     return str(exc).strip()[:3]
 
@@ -840,6 +881,11 @@ class FtpRemote(Remote):
             self.log(f'Note: this server refused the full path ({first}); using CWD + file name from now on.')
         return result
 
+    @property
+    def listing_mtime_exact(self):
+        # MLSD dates are UTC to the second; LIST has none we can use (local time zone, minutes)
+        return self._mlsd_ok
+
     def _mdtm(self, path):
         try:
             resp = self._op('MDTM', path, lambda p: self.ftp.voidcmd('MDTM ' + p))
@@ -992,7 +1038,13 @@ class FtpRemote(Remote):
     def chmod(self, path, mode):
         self._op('SITE CHMOD', path, lambda p: self.ftp.voidcmd(f'SITE CHMOD {mode & 0o7777:o} {p}'))
 
-    def upload(self, local, remote, progress, cancel=None, resume=False):
+    def _resume_spans(self, end):
+        # only the tail, read up to the end of the server's file: stopping an FTP download early
+        # leaves some servers' replies out of step with the next command (the STOR that follows)
+        start = max(0, end - RESUME_CHECK)
+        return [(start, end - start)]
+
+    def upload(self, local, remote, progress, cancel=None, resume=False, allow_complete=True):
         """STOR the file. With resume=True (we started this upload earlier and the link dropped) the
         part the server already has is not sent again: REST <size> + STOR, or APPE on servers
         that refuse REST. If the server's copy is already complete nothing is sent."""
@@ -1007,8 +1059,11 @@ class FtpRemote(Remote):
         offset = 0
         if resume and total > 0:
             have = self.file_size(remote)
-            if have is not None and 0 < have <= total:
-                offset = have
+            if have is not None and 0 < have <= total and (have < total or allow_complete):
+                if self._resume_ok(local, remote, have):
+                    offset = have
+                else:
+                    self.log(f'Resume: the copy of {remote} on the server is a different file - sending all of it.')
         if offset >= total > 0:
             progress(total)
             self.log(f'Resume: {remote} is already complete on the server.')
@@ -1318,7 +1373,7 @@ class SftpRemote(Remote):
     def chmod(self, path, mode):
         self.sftp.chmod(norm_remote(path), mode & 0o7777)
 
-    def upload(self, local, remote, progress, cancel=None, resume=False):
+    def upload(self, local, remote, progress, cancel=None, resume=False, allow_complete=True):
         remote = norm_remote(remote)
         total = os.path.getsize(local)
         offset = 0
@@ -1327,11 +1382,14 @@ class SftpRemote(Remote):
                 have = self.sftp.stat(remote).st_size or 0
             except IOError:
                 have = 0
-            if have == total:
+            if have == total and allow_complete:
                 offset = total
             elif 0 < have < total:
                 # go back a little: the last blocks of a pipelined write may not have landed
                 offset = max(0, have - SFTP_RESUME_BACK) // CHUNK * CHUNK
+            if offset and not self._resume_ok(local, remote, offset):
+                self.log(f'Resume: the copy of {remote} on the server is a different file - sending all of it.')
+                offset = 0
         if offset >= total > 0:
             progress(total)
             self.log(f'Resume: {remote} is already complete on the server.')
@@ -2101,6 +2159,7 @@ class Uploader(_Engine):
         self.confirm_delete = confirm_delete
         self._listing_cache = {}
         self._list_lk = threading.Lock()
+        self._list_locks = {}
         self._made = set()
         self._plan = Plan()
         self.remote_base = '/'
@@ -2234,14 +2293,32 @@ class Uploader(_Engine):
                     self._listing_cache[d] = {}
 
     def _listing(self, conn: _Conn, rdir: str) -> Dict[str, RemoteEntry]:
+        """The server's listing of rdir, fetched once per folder. Only "no such folder" counts as
+        empty: a dropped connection or timeout is raised (so the caller's retry reconnects)
+        instead of being cached as an empty folder, which would make sync re-upload everything
+        in it and let "skip"/"ask" overwrite files without asking. Each folder has its own lock,
+        so connections listing different folders don't wait for each other."""
         with self._list_lk:
-            if rdir not in self._listing_cache:
-                try:
-                    entries = conn.remote.listdir(rdir)
-                except (ftplib.error_perm, IOError, FileNotFoundError):
-                    entries = []
-                self._listing_cache[rdir] = {e.name: e for e in entries}
-            return self._listing_cache[rdir]
+            cached = self._listing_cache.get(rdir)
+            if cached is not None:
+                return cached
+            lock = self._list_locks.setdefault(rdir, threading.Lock())
+        with lock:
+            with self._list_lk:
+                cached = self._listing_cache.get(rdir)
+            if cached is not None:
+                return cached
+            try:
+                entries = conn.remote.listdir(rdir)
+            except ftplib.error_perm:
+                entries = []          # 5xx: the folder is not there (or not listable)
+            except OSError as e:
+                if not isinstance(e, FileNotFoundError) and getattr(e, 'errno', None) != errno.ENOENT:
+                    raise
+                entries = []
+            listing = {e.name: e for e in entries}
+            with self._list_lk:
+                return self._listing_cache.setdefault(rdir, listing)
 
     def _unchanged(self, conn: _Conn, t: FileTask) -> bool:
         entry = self._listing(conn, posixpath.dirname(t.remote)).get(posixpath.basename(t.remote))
@@ -2335,6 +2412,7 @@ class Uploader(_Engine):
             return
         sent = [0]
         started = [False]
+        reached = [False]   # bytes of this file reached the server in an earlier attempt of this run
         try:
             if not self.sync and (self.conflict_mode != 'overwrite' or self._sticky):
                 if self._upload_conflict(conn, t) == 'skip':
@@ -2353,6 +2431,8 @@ class Uploader(_Engine):
                 return
 
             def progress(n):
+                if n > 0:
+                    reached[0] = True
                 with self.lk:
                     add = min(n, max(0, t.size - sent[0]))
                     sent[0] += add
@@ -2368,12 +2448,17 @@ class Uploader(_Engine):
                     sent[0] = 0
                 self.rep.file_progress(t.rel, 0, t.size)
                 self._ensure_dir(conn, posixpath.dirname(t.remote))
-                # a retry after a dropped link continues the half-sent file
-                again = tries[0] > 0 or self.resume
+                # A retry after a dropped link continues the half-sent file - but only if some of it
+                # got there (otherwise whatever has that name on the server is an older file).
+                # A resumed job continues a partial copy left by the last run; a full-size copy
+                # that the unchanged-check above did not accept is an old version: send it again.
+                # The remote side also checks the bytes before continuing.
+                retry = tries[0] > 0 and reached[0]
                 tries[0] += 1
                 started[0] = True
-                if again:
-                    conn.remote.upload(t.local, t.remote, progress, self.cancel, resume=True)
+                if retry or self.resume:
+                    conn.remote.upload(t.local, t.remote, progress, self.cancel, resume=True,
+                                       allow_complete=retry)
                 else:
                     conn.remote.upload(t.local, t.remote, progress, self.cancel)
                 self._finish_file(conn, t)
@@ -2450,9 +2535,18 @@ class Uploader(_Engine):
         if getattr(r, 'preserves_mtime', True) and not getattr(r, 'mtime_unsupported', False):
             try:
                 r.set_mtime(t.remote, t.mtime)
-            except Exception:
-                r.preserves_mtime = False
-                r.mtime_unsupported = True
+            except CancelledError:
+                raise
+            except Exception as e:
+                if _mtime_unsupported(e):
+                    r.preserves_mtime = False
+                    r.mtime_unsupported = True
+                    self.rep.log(f'The server cannot set file dates ({e}); sync will compare sizes and '
+                                 f'upload times instead.')
+                else:
+                    # a one-off (dropped link, a locked file): this file keeps the upload time,
+                    # the next ones still get their dates
+                    self.rep.log(f'Could not set the date of {t.rel}: {e}')
         mt = None
         if not hasattr(r, 'file_size'):
             st = r.stat(t.remote)
@@ -2759,11 +2853,34 @@ class Downloader(_Engine):
         self.rep.log('Done: ' + new.summary())
         return new
 
+    @staticmethod
+    def _stamp(t: DownTask):
+        """Give the downloaded file the server's modified time (when the listing had an exact one),
+        so Compare, Sync and a resumed job can tell it is the same file."""
+        if t.mtime:
+            try:
+                os.utime(t.local, (t.mtime, t.mtime))
+            except OSError:
+                pass
+
+    @staticmethod
+    def _already_here(t: DownTask) -> bool:
+        """Resumed job: is this file already on the PC? Same size AND the server's date (which a
+        finished download is stamped with). Without a server date it cannot be told apart from
+        an older local copy of the same size, so it is fetched again."""
+        try:
+            st = os.stat(t.local)
+        except OSError:
+            return False
+        if not os.path.isfile(t.local) or not t.size or st.st_size != t.size or not t.mtime:
+            return False
+        return abs(int(st.st_mtime) - t.mtime) <= MTIME_TOLERANCE
+
     def _process(self, conn: _Conn, t: DownTask):
         res = self.res
         got = [0]
         try:
-            if self.resume and os.path.isfile(t.local) and t.size and os.path.getsize(t.local) == t.size:
+            if self.resume and self._already_here(t):
                 with self.lk:
                     res.skipped.append(t.rel)
                 self.rep.log(f'SKIP (already complete) {t.rel}')
@@ -2816,6 +2933,7 @@ class Downloader(_Engine):
             self.rep.log(f'Downloading {t.rel} ({human_size(t.size)})')
             self.rep.file_event(t.rel, 'start', t.size)
             conn.retry('Download ' + t.rel, do_download)
+            self._stamp(t)
             with self.lk:
                 res.downloaded.append(t.rel)
                 res.bytes_done += max(t.size, got[0])

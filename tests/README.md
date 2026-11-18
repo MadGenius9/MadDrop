@@ -1,5 +1,13 @@
 # Tests
 
+`test_regressions.py` needs no outside servers (it starts a local FTP server) and runs in CI on
+every pull request. It covers resume against older server/PC files, downloads keeping the
+server's date, sync catching same-size edits, listing errors and failed date-sets:
+
+```
+python tests/test_regressions.py
+```
+
 Both test scripts talk to real servers. To set them up on Linux:
 
 ```
