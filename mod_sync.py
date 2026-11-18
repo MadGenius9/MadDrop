@@ -133,42 +133,48 @@ def scan_remote(remote: core.Remote, root: str, skip_junk: bool = True,
     return out
 
 
+def _try_mtime(pm, path) -> Optional[int]:
+    try:
+        return pm(path)
+    except core.CancelledError:
+        raise
+    except Exception:
+        return None
+
+
 def _same(lo: Entry, ro: Entry, remote: Optional[core.Remote], remote_path: str, budget: List[int],
-          remote_preserves: bool) -> Tuple[bool, Optional[int]]:
-    """Same size and same modified time? Returns (same, exact remote mtime used)."""
-    pm0 = getattr(remote, 'precise_mtime', None) if remote is not None else None
-    if lo.size != ro.size:
-        if pm0 is not None and budget[0] > 0:
-            budget[0] -= 1
-            try:
-                exact = pm0(remote_path)
-            except Exception:
-                exact = None
-            if exact is not None:
-                return False, exact
-        return False, ro.mtime
-    rm = ro.mtime
-    if rm is not None and lo.mtime is not None and abs(rm - lo.mtime) <= core.MTIME_TOLERANCE:
-        return True, rm
-    if not remote_preserves and rm is not None and lo.mtime is not None and rm >= lo.mtime - core.MTIME_TOLERANCE:
-        return True, rm
-    pm = getattr(remote, 'precise_mtime', None) if remote is not None else None
-    if pm is not None and budget[0] > 0:
+          remote_preserves: bool, want_time: bool = False) -> Tuple[Optional[bool], Optional[int]]:
+    """Is the server's file the same as the PC's? Returns (same, remote mtime used). `same` is
+    None when it cannot be told: same size, but no trustworthy server date for the file.
+
+    SFTP and MLSD listings carry exact dates. A LIST-only FTP server's dates are useless, so a
+    same-size file costs one MDTM, out of `budget` (budget[0]: calls left, budget[1]: MDTM
+    failures in a row - a server that never answers MDTM stops being asked)."""
+    exact = remote is None or getattr(remote, 'listing_mtime_exact', True)
+    pm = None if exact else getattr(remote, 'precise_mtime', None)
+
+    def ask():
+        if pm is None or budget[0] <= 0:
+            return None
         budget[0] -= 1
-        try:
-            exact = pm(remote_path)
-        except Exception:
-            exact = None
-        if exact is not None:
-            rm = exact
-            if lo.mtime is not None and abs(rm - lo.mtime) <= core.MTIME_TOLERANCE:
-                return True, rm
-            if not remote_preserves and lo.mtime is not None and rm >= lo.mtime - core.MTIME_TOLERANCE:
-                return True, rm
-            return False, rm
+        m = _try_mtime(pm, remote_path)
+        budget[1] = 0 if m is not None else budget[1] + 1
+        if budget[1] >= 5:
+            budget[0] = 0
+        return m
+    if lo.size != ro.size:
+        # different either way; the date only helps pick a side in mirror mode
+        rm = ro.mtime if exact else None
+        if want_time and not exact:
+            rm = ask()
+        return False, rm
+    rm = ro.mtime if exact else ask()
     if rm is None or lo.mtime is None:
+        return None, rm
+    if abs(rm - lo.mtime) <= core.MTIME_TOLERANCE:
         return True, rm
-    if pm is None or budget[0] <= 0:
+    if not remote_preserves and rm >= lo.mtime - core.MTIME_TOLERANCE:
+        # the server cannot keep our dates: a copy at least as new as ours is the one we sent
         return True, rm
     return False, rm
 
@@ -182,7 +188,7 @@ def compare(local: Dict[str, Entry], remote_map: Dict[str, Entry], direction: st
     if direction not in DIRECTIONS:
         raise ValueError(direction)
     preserves = bool(getattr(remote, 'preserves_mtime', True)) and not getattr(remote, 'mtime_unsupported', False)
-    budget = [MAX_MDTM_CHECKS]
+    budget = [MAX_MDTM_CHECKS, 0]
     items = []
     keys = sorted(set(local) | set(remote_map), key=lambda k: (k.count('/'), k.lower()))
     local_has_children = {k.rpartition('/')[0] for k in local if '/' in k}
@@ -241,8 +247,18 @@ def compare(local: Dict[str, Entry], remote_map: Dict[str, Entry], direction: st
                                       lo.size, ro.size, lo.mtime, ro.mtime, checked=False,
                                       note='a file on one side, a folder on the other'))
                 continue
-            same, rm = _same(lo, ro, remote, core.rjoin(remote_root, rel), budget, preserves)
+            same, rm = _same(lo, ro, remote, core.rjoin(remote_root, rel), budget, preserves,
+                             want_time=direction == 'mirror')
             if same:
+                continue
+            if same is None:
+                # same size, unknown server date: don't guess - show it, unticked
+                if direction == 'down':
+                    items.append(SyncItem(rel, 'conflict', 'download', False, ro.size, lo.size, rm, lo.mtime,
+                                          checked=False, note='same size; the server gave no date to compare'))
+                else:
+                    items.append(SyncItem(rel, 'conflict', 'upload', False, lo.size, ro.size, lo.mtime, rm,
+                                          checked=False, note='same size; the server gave no date to compare'))
                 continue
             lm, rmt = lo.mtime or 0, rm or 0
             if direction == 'up':
@@ -375,7 +391,10 @@ def apply(items: List[SyncItem], local_root: str, remote_root: str, make_remote:
         out.skipped += len(r.skipped)
         out.failed += list(r.failed)
         out.cancelled = out.cancelled or r.cancelled
-        _stamp_downloads(dfiles, make_remote, cancel)
+        # only files that really arrived: stamping a failed one's old local copy with the server's
+        # date would make the next preview call it unchanged
+        got = set(r.downloaded)
+        _stamp_downloads([t for t in dfiles if t.rel in got], make_remote, cancel)
 
     ups = [i for i in todo if i.action == 'upload']
     if ups and not cancel.is_set() and not out.cancelled:
