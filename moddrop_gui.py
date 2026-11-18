@@ -2181,13 +2181,14 @@ class App(*_BASES):
                           details=names[:30], icon='danger')
         if not ans:
             return
-        paths = [core.rjoin(self.remote_path, e.name) for e in sel]
+        paths = [(core.rjoin(self.remote_path, e.name), e.is_dir) for e in sel]
         self.cancel_event.clear()
 
         def fn(r):
             n = 0
-            for p in paths:
-                n += core.delete_tree(r, p, self.cancel_event, lambda m: self.post(lambda m=m: self.transfers.log(m)))
+            for p, is_dir in paths:
+                n += core.delete_tree(r, p, self.cancel_event, lambda m: self.post(lambda m=m: self.transfers.log(m)),
+                                      is_dir)
             return (r.listdir(self.remote_path), n)
         self._browser_op(fn, lambda res: (self.toast('Deleted', f'{res[1]} item(s) removed from the server', 'success'),
                                           self.transfers.log(f'Deleted {res[1]} item(s).'),

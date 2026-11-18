@@ -45,6 +45,14 @@ xvfb-run python tests/gui_smoke.py
 - copy between server tabs
 - local rename and delete
 
+`ftp_roundtrips.py` counts the FTP commands (network round trips) MadDrop sends per file for
+uploads, re-uploads, sync, download, sync preview and delete. `--list-only` hides MLSD like older
+servers; `--latency 50` adds 50 ms per reply and times each step:
+
+```
+python tests/ftp_roundtrips.py --list-only --latency 50
+```
+
 `gui_stress.py` starts its own FTP server and uploads 11,000 tiny files through the real window
 (`--skip` runs it again in Sync mode so every file is skipped). It fails if the window ever goes
 more than 0.5 s without handling events:

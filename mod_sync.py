@@ -362,7 +362,7 @@ def apply(items: List[SyncItem], local_root: str, remote_root: str, make_remote:
                         if remote is None:
                             remote = make_remote()
                             remote.connect()
-                        core.delete_tree(remote, core.rjoin(remote_root, i.rel), cancel, rep.log)
+                        core.delete_tree(remote, core.rjoin(remote_root, i.rel), cancel, rep.log, i.is_dir)
                     out.deleted += 1
                     rep.log(f'DELETED {i.rel}')
                 except core.CancelledError:

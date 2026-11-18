@@ -38,7 +38,7 @@ auth = DummyAuthorizer()
 auth.add_user('u', 'p', ROOT, perm='elradfmwMT')
 handler = type('H', (FTPHandler,), {})
 handler.authorizer = auth
-handler.passive_ports = range(32000, 32200)
+handler.passive_ports = range(32000, 32900)
 srv = ThreadedFTPServer(('127.0.0.1', 0), handler)
 PORT = srv.socket.getsockname()[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -217,6 +217,64 @@ up = core.Uploader(lambda: MfmtOnce(S), Logs(), retry_delay=0.1, workers=1)
 up.run([pc6], '/')
 dated = [i for i in range(4) if int(os.path.getmtime(srv_path('Dates', f'd{i}.xml'))) == 1_600_000_000 + i]
 check('one failed date-set does not switch dates off for the rest', len(dated) == 3, dated)
+
+# ------------------------------------------------------------- 7. FTP round trips
+cmds = []
+_orig_putline = core._FtpLog.putline
+
+
+def _count_putline(self, line):
+    cmds.append(line.split(' ', 1)[0].upper())
+    return _orig_putline(self, line)
+
+
+core._FtpLog.putline = _count_putline
+pc7 = os.path.join(D, 'pc7', 'Trips')
+for i in range(12):
+    put(os.path.join(pc7, f'sub{i % 3}', f't{i}.xml'), b'<t/>' * (i + 1), 1_600_000_000 + i)
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=2).run([pc7], '/')
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=2, conflict_mode='ask',
+              on_conflict=lambda c: ('overwrite', True)).run([pc7], '/')
+check('listings stay in binary mode (no TYPE A / TYPE I flip per folder)', cmds.count('TYPE') <= 2,
+      cmds.count('TYPE'))
+check('existing folders are found in the listing, not re-made (ask mode)', 'MKD' not in cmds, cmds.count('MKD'))
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=2).run([pc7], '/')
+check('overwrite mode: one MKD per existing folder', cmds.count('MKD') == 4, cmds.count('MKD'))
+r = core.make_remote(S)
+r.connect()
+cmds.clear()
+n = core.delete_tree(r, '/Trips')
+r.close()
+check('delete: one DELE per file, no SIZE/MDTM/CWD probing',
+      n == 16 and cmds.count('DELE') == 12 and 'SIZE' not in cmds and 'MDTM' not in cmds, (n, cmds.count('CWD')))
+
+
+class Vsftpd(core.FtpRemote):
+    """Answers MKD of an existing folder with a bare 550, like vsftpd."""
+    def connect(self):
+        super().connect()
+        real = self.ftp.voidcmd
+
+        def voidcmd(cmd):
+            if cmd.upper().startswith('MKD '):
+                try:
+                    return real(cmd)
+                except ftplib.error_perm:
+                    raise ftplib.error_perm('550 Create directory operation failed.')
+            return real(cmd)
+        self.ftp.voidcmd = voidcmd
+
+
+os.makedirs(srv_path('Vs', 'old'), exist_ok=True)
+v = Vsftpd(S)
+v.connect()
+cmds.clear()
+made = v.mkdir('/Vs/old')
+check('vsftpd-style bare 550 on an existing folder: MKD + one CWD', made is False and cmds == ['MKD', 'CWD'], cmds)
+v.close()
+core._FtpLog.putline = _orig_putline
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)

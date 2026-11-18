@@ -652,6 +652,8 @@ class _FtpLog:
 
     def _redundant(self, cmd: str) -> bool:
         up = cmd.upper()
+        if up == 'TYPE A' and self._list_binary and self.cur_type == 'I':
+            return True
         if up.startswith('TYPE '):
             return self.cur_type == up[5:].strip()
         if up.startswith('OPTS MLST'):
@@ -691,6 +693,18 @@ class _FtpLog:
         conn, size = super().ntransfercmd(cmd, rest)
         self.data_sock = conn
         return conn, size
+
+    def retrlines(self, cmd, callback=None):
+        """LIST / MLSD without ftplib's 'TYPE A' first: listings read fine in binary mode (it is
+        what FileZilla does), and switching to ASCII and back to binary for the next transfer
+        cost two round trips per folder."""
+        self._list_binary = True
+        try:
+            return super().retrlines(cmd, callback)
+        finally:
+            self._list_binary = False
+
+    _list_binary = False
 
 
 class LoggedFTP(_FtpLog, ftplib.FTP):
@@ -996,12 +1010,29 @@ class FtpRemote(Remote):
         return None
 
     def mkdir(self, path):
-        """Create a folder. Returns False if it was already there, True if just created."""
+        """Create a folder. Returns False if it was already there, True if just created.
+        A refused MKD is usually "already exists" - said in words by most servers, or as a bare
+        550 by vsftpd and friends; one CWD tells. Only then is CWD <parent> + MKD <name> tried
+        (for servers that refuse absolute paths)."""
+        path = norm_remote(path)
+
+        def exists(reply: str) -> bool:
+            r = reply.lower()
+            return 'exist' in r or 'already' in r
+        if not self._prefer_rel:
+            try:
+                self.ftp.voidcmd('MKD ' + path)
+                return True
+            except ftplib.error_perm as e:
+                if _reply_code(e) in ('530', '532'):
+                    raise
+                if exists(str(e)) or self._is_dir_cwd(path):
+                    return False
         try:
             self._op('MKD', path, lambda p: self.ftp.voidcmd('MKD ' + p))
             return True
         except FtpOpError as e:
-            if 'exist' in e.reply.lower() or 'already' in e.reply.lower():
+            if exists(e.reply):
                 return False
             raise
 
@@ -2085,6 +2116,13 @@ class _Engine:
     def _not_attempted(self, tasks):
         raise NotImplementedError
 
+    def _needs_exact_dates(self) -> bool:
+        """Is the other side's exact date needed for a conflict? For "newer", always; for "ask",
+        only until the user picks an answer "for all" (then no dialog will show the dates)."""
+        if self._sticky:
+            return self._sticky == 'newer'
+        return self.conflict_mode in ('ask', 'newer')
+
     def _resolve_conflict(self, c: 'Conflict') -> str:
         """Decide what to do with an existing target: 'overwrite', 'skip' or 'rename'.
         Only the worker that hit the conflict waits (for the dialog); the others keep going."""
@@ -2275,6 +2313,14 @@ class Uploader(_Engine):
             parent = posixpath.dirname(d)
             if parent and parent != d:
                 self._ensure_dir(conn, parent)
+            if self._lists_folders():
+                # this mode lists folders anyway (to compare files), so the parent's listing
+                # says whether d is already there - cheaper than a failing MKD (or two)
+                e = self._listing(conn, parent).get(posixpath.basename(d))
+                if e is not None and e.is_dir:
+                    with self.lk:
+                        self._made.add(d)
+                    return
 
             def mk():
                 try:
@@ -2291,6 +2337,10 @@ class Uploader(_Engine):
             if created:
                 with self._list_lk:
                     self._listing_cache[d] = {}
+
+    def _lists_folders(self) -> bool:
+        """Will files be checked against the server's folder listings in this run?"""
+        return self.sync or self.resume or self.conflict_mode != 'overwrite' or bool(self._sticky)
 
     def _listing(self, conn: _Conn, rdir: str) -> Dict[str, RemoteEntry]:
         """The server's listing of rdir, fetched once per folder. Only "no such folder" counts as
@@ -2326,8 +2376,14 @@ class Uploader(_Engine):
             return False
         rm = entry.mtime
         if rm is None:
-            st = conn.remote.stat(t.remote)
-            rm = st.mtime if st else None
+            # LIST-only FTP: the size is already known from the listing, so only the date is
+            # missing - one MDTM, not stat()'s CWD + SIZE + MDTM
+            pm = getattr(conn.remote, 'precise_mtime', None)
+            if pm is not None:
+                rm = pm(t.remote)
+            else:
+                st = conn.remote.stat(t.remote)
+                rm = st.mtime if st else None
         if rm is None:
             return False
         if abs(rm - t.mtime) <= MTIME_TOLERANCE:
@@ -2501,7 +2557,7 @@ class Uploader(_Engine):
             return 'overwrite'
         dst_mtime = entry.mtime
         pm = getattr(conn.remote, 'precise_mtime', None)
-        if pm is not None and (self.conflict_mode in ('ask', 'newer') or self._sticky == 'newer'):
+        if pm is not None and self._needs_exact_dates():
             exact = conn.retry('Date of ' + t.rel, lambda: pm(t.remote))
             if exact is not None:
                 dst_mtime = exact
@@ -2671,13 +2727,17 @@ class Uploader(_Engine):
 
 
 def delete_tree(remote: Remote, path: str, cancel: Optional[threading.Event] = None,
-                log: Callable[[str], None] = lambda m: None) -> int:
-    """Delete a remote file or folder (recursively). Returns number of items removed."""
+                log: Callable[[str], None] = lambda m: None, is_dir: Optional[bool] = None) -> int:
+    """Delete a remote file or folder (recursively). Returns number of items removed.
+    `is_dir`: already known (from a listing) - saves asking the server what it is, which on
+    FTP costs CWD + SIZE + MDTM for every single file."""
     path = norm_remote(path)
-    st = remote.stat(path)
-    if st is None:
-        return 0
-    if not st.is_dir:
+    if is_dir is None:
+        st = remote.stat(path)
+        if st is None:
+            return 0
+        is_dir = st.is_dir
+    if not is_dir:
         remote.remove(path)
         log(f'DELETED {path}')
         return 1
@@ -2685,7 +2745,7 @@ def delete_tree(remote: Remote, path: str, cancel: Optional[threading.Event] = N
     for e in remote.listdir(path):
         if cancel is not None and cancel.is_set():
             raise CancelledError()
-        count += delete_tree(remote, rjoin(path, e.name), cancel, log)
+        count += delete_tree(remote, rjoin(path, e.name), cancel, log, e.is_dir)
     remote.rmdir(path)
     log(f'DELETED folder {path}')
     return count + 1
@@ -2891,7 +2951,7 @@ class Downloader(_Engine):
                 st = os.stat(t.local)
                 src_mtime = t.mtime
                 pm = getattr(conn.remote, 'precise_mtime', None)
-                if pm is not None and (self.conflict_mode in ('ask', 'newer') or self._sticky == 'newer'):
+                if pm is not None and self._needs_exact_dates():
                     exact = conn.retry('Date of ' + t.rel, lambda: pm(t.remote))
                     if exact is not None:
                         src_mtime = exact
