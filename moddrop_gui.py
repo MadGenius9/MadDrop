@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import itertools
 import ftplib
 import os
 import posixpath
@@ -73,49 +74,71 @@ def elide(text: str, n: int = 52) -> str:
     return text if len(text) <= n else '…' + text[-(n - 1):]
 
 
+class _Batch:
+    """Everything the workers reported since the window last looked."""
+    __slots__ = ('logs', 'events', 'progress', 'overall', 'scan', 'scan_done', 'conns')
+
+    def __init__(self):
+        self.logs = []
+        self.events = []          # (name, status, size) in the order they happened
+        self.progress = {}        # name -> (done, total), latest only
+        self.overall = None
+        self.scan = None
+        self.scan_done = None
+        self.conns = None
+
+
 class UiReporter(core.Reporter):
-    """Thread-safe bridge: worker thread -> Tk main thread (throttled). Bound to ONE tab (session)."""
+    """Thread-safe bridge: worker threads -> Tk main thread. Bound to ONE tab (session).
+
+    Workers only append to a buffer. The first report after a flush posts ONE flush call to
+    the window; whatever arrives before the window gets to it rides along. So the window
+    does one batch of work per turn of its event loop however fast files go by (11 000
+    small files used to send ~60 000 separate messages and froze it for the whole job).
+    Because the flush goes through the same queue as everything else, a batch is always
+    applied before anything a worker posts after it (such as the end-of-job summary)."""
+
     def __init__(self, app, sess=None):
         self.app = app
         self.sess = sess or app.sess
-        self._t_files = {}
-        self._t_over = 0.0
+        self._lk = threading.Lock()
+        self._b = _Batch()
+        self._posted = False
 
-    def _post(self, fn):
-        self.app.post(fn, self.sess)
+    def _add(self, fn):
+        with self._lk:
+            fn(self._b)
+            if self._posted:
+                return
+            self._posted = True
+        self.app.post(self._flush, self.sess)
+
+    def _flush(self):
+        with self._lk:
+            b, self._b = self._b, _Batch()
+            self._posted = False
+        self.sess.transfers.apply_batch(b)
 
     def log(self, message):
-        self._post(lambda m=message: self.sess.transfers.log(m))
+        self._add(lambda b: b.logs.append(f"{time.strftime('%H:%M:%S')}  {message}"))
 
     def file_event(self, name, status, size):
-        self._post(lambda: self.sess.transfers.file_event(name, status, size))
+        self._add(lambda b: b.events.append((name, status, size)))
 
     def file_progress(self, name, done, total):
-        now = time.time()
-        # at most ~10 updates a second per file; the last one always goes through
-        if done < total and now - self._t_files.get(name, 0.0) < 0.1:
-            return
-        if done >= total:
-            self._t_files.pop(name, None)
-        else:
-            self._t_files[name] = now
-        self._post(lambda: self.sess.transfers.file_progress(name, done, total))
+        self._add(lambda b: b.progress.__setitem__(name, (done, total)))
 
     def overall_progress(self, done, total, files_done, files_total):
-        now = time.time()
-        if done < total and now - self._t_over < 0.06:
-            return
-        self._t_over = now
-        self._post(lambda: self.sess.transfers.overall(done, total, files_done, files_total))
+        self._add(lambda b: setattr(b, 'overall', (done, total, files_done, files_total)))
 
     def scan_progress(self, folders, files, current, skipped):
-        self._post(lambda: self.sess.transfers.scan_progress(folders, files, current, skipped))
+        self._add(lambda b: setattr(b, 'scan', (folders, files, current, skipped)))
 
     def scan_done(self, folders, files, skipped):
-        self._post(lambda: self.sess.transfers.scan_done(folders, files, skipped))
+        self._add(lambda b: setattr(b, 'scan_done', (folders, files, skipped)))
 
     def connections(self, active, wanted):
-        self._post(lambda: self.sess.transfers.set_connections(active, wanted))
+        self._add(lambda b: setattr(b, 'conns', (active, wanted)))
 
 
 class TransferPanel(ctk.CTkFrame):
@@ -334,7 +357,7 @@ class TransferPanel(ctk.CTkFrame):
             self.qbox.pack_forget()
             return
         self.qbox.pack(side='bottom', fill='x', pady=(2, 2))
-        names = list(self.queued.items())[:len(self.qlabels)]
+        names = list(itertools.islice(self.queued.items(), len(self.qlabels)))
         for lb, (n, sz) in zip(self.qlabels, names):
             lb.configure(text=f'   ○  {elide(n, 60)}   ·   {core.human_size(sz)}  ·  queued')
             lb.pack(fill='x')
@@ -381,17 +404,75 @@ class TransferPanel(ctk.CTkFrame):
             ctk.CTkLabel(self.list, text=f'… and {len(failed) - limit} more - the Log tab lists all of them.',
                          font=self.app.f_small, text_color=th.MUTED).pack(pady=4)
 
+    LOG_LINES = 6000
+
     def log(self, msg: str):
+        self.log_lines([f"{time.strftime('%H:%M:%S')}  {msg}"])
+
+    def log_lines(self, lines: List[str]):
+        """Append already time-stamped lines in one go (one insert, one scroll)."""
+        if not lines:
+            return
+        if len(lines) > self.LOG_LINES:
+            lines = lines[-self.LOG_LINES:]
         self.log_box.configure(state='normal')
-        self.log_box.insert('end', f"{time.strftime('%H:%M:%S')}  {msg}\n")
+        self.log_box.insert('end', '\n'.join(lines) + '\n')
         # keep the log from growing without end
         try:
-            if int(self.log_box.index('end-1c').split('.')[0]) > 6000:
-                self.log_box.delete('1.0', '1500.0')
+            n = int(self.log_box.index('end-1c').split('.')[0])
+            if n > self.LOG_LINES:
+                self.log_box.delete('1.0', f'{n - self.LOG_LINES + 1500}.0')
         except Exception:
             pass
         self.log_box.see('end')
         self.log_box.configure(state='disabled')
+
+    # rows for files that finished inside one batch without ever being drawn as running:
+    # only the newest few get a row, the rest only move the counters
+    BATCH_DONE_ROWS = 6
+    ROW_BUDGET = 0.04
+
+    def apply_batch(self, b: '_Batch'):
+        """Apply one batch from UiReporter: a bounded amount of widget work however many files
+        it covers."""
+        end = time.perf_counter() + self.ROW_BUDGET
+        self.log_lines(b.logs)
+        if b.conns is not None:
+            self.set_connections(*b.conns)
+        if b.scan is not None:
+            self.scan_progress(*b.scan)
+        if b.scan_done is not None:
+            self.scan_done(*b.scan_done)
+        if b.events:
+            final = {}                      # name -> (status, size): where each file ended up
+            for name, status, size in b.events:
+                if status == 'queued':
+                    self.queued[name] = size
+                else:
+                    final[name] = (status, size)
+            if final:
+                for name in final:
+                    self.queued.pop(name, None)
+                fresh = [n for n, (st, _) in final.items() if st != 'start' and n not in self.rows]
+                drawn = set(fresh[-self.BATCH_DONE_ROWS:])
+                # CTk widgets are slow to (re)draw: stop touching rows once this batch has had its
+                # share of time - the counters above the list stay exact either way
+                for name, (status, size) in final.items():
+                    show = name in self.rows or status == 'start' or name in drawn
+                    if show and time.perf_counter() < end:
+                        self.file_event(name, status, size)
+                    else:
+                        if name in self.rows and status != 'start':
+                            self.rows[name]['state'] = status    # free the row for reuse
+                        if status == 'failed':
+                            self.failed_count += 1
+            self._schedule_queue()
+        for name, (done, total) in b.progress.items():
+            r = self.rows.get(name)
+            if r is not None and r['state'] == 'run' and time.perf_counter() < end:
+                self.file_progress(name, done, total)
+        if b.overall is not None:
+            self.overall(*b.overall)
 
     def begin(self, title: str):
         self.active = True
@@ -429,6 +510,25 @@ class TransferPanel(ctk.CTkFrame):
             self.over_bar.configure(progress_color=th.DANGER)
 
     def _make_row(self, name: str, size: int) -> dict:
+        """A row at the top of the list. Once the list is full, the oldest finished row's widgets
+        are reused (building CTk widgets is the slow part, so rows are not destroyed and rebuilt)."""
+        newest = next(reversed(self.rows.values()))['frame'] if self.rows else None
+        if len(self.rows) >= self.MAX_ROWS:
+            old = next((k for k, v in self.rows.items() if v['state'] != 'run'), None)
+            if old is not None:
+                row = self.rows.pop(old)
+                if row['frame'] is newest:
+                    newest = None
+                row['icon'].configure(image=self.app.icons.glyph('chev_right', 14, color='#a3e635'))
+                row['name'].configure(text=elide(name))
+                row['info'].configure(text='', text_color=th.MUTED)
+                row['bar'].configure(progress_color=th.ACCENT)
+                row['bar'].set(0)
+                row.update(size=size, t0=time.time(), state='run')
+                if newest is not None:
+                    row['frame'].pack(fill='x', before=newest)
+                self.rows[name] = row
+                return row
         f = ctk.CTkFrame(self.list, fg_color='transparent', height=34)
         f.columnconfigure(1, weight=1)
         icon = ctk.CTkLabel(f, text='', width=22, image=self.app.icons.glyph('chev_right', 14, color='#a3e635'))
@@ -440,7 +540,6 @@ class TransferPanel(ctk.CTkFrame):
         bar = ctk.CTkProgressBar(f, height=5, corner_radius=3, progress_color=th.ACCENT, fg_color=th.PANEL3)
         bar.set(0)
         bar.grid(row=1, column=0, columnspan=3, sticky='ew', padx=8, pady=(2, 5))
-        newest = next(reversed(self.rows.values()))['frame'] if self.rows else None
         f.pack(fill='x', before=newest) if newest is not None else f.pack(fill='x')
         row = dict(frame=f, icon=icon, name=nm, info=info, bar=bar, size=size, t0=time.time(), state='run')
         self.rows[name] = row
@@ -1051,8 +1150,19 @@ class App(*_BASES):
         """Run fn on the Tk thread, in the context of `sess` (default: the tab this thread is working for)."""
         self.ui_q.put((fn, sess or self.sess))
 
+    POLL_BUDGET = 0.03   # seconds of posted work per turn; then the window gets to redraw and take input
+
     def _poll(self):
+        # Work only through what is queued now, and for at most POLL_BUDGET: items posted
+        # meanwhile wait for the next turn instead of keeping the window from ever redrawing.
+        end = time.perf_counter() + self.POLL_BUDGET
+        n = self.ui_q.qsize()
+        more = False
         while True:
+            if n <= 0 or time.perf_counter() > end:
+                more = not self.ui_q.empty()
+                break
+            n -= 1
             try:
                 fn, sess = self.ui_q.get_nowait()
             except queue.Empty:
@@ -1068,7 +1178,7 @@ class App(*_BASES):
                 traceback.print_exc()
             except Exception:
                 traceback.print_exc()
-        self._poll_id = self.after(40, self._poll)
+        self._poll_id = self.after(10 if more else 40, self._poll)
 
     def destroy(self):
         try:

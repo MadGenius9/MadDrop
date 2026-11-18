@@ -36,3 +36,11 @@ xvfb-run python tests/gui_smoke.py
 - edit in place
 - copy between server tabs
 - local rename and delete
+
+`gui_stress.py` starts its own FTP server and uploads 11,000 tiny files through the real window
+(`--skip` runs it again in Sync mode so every file is skipped). It fails if the window ever goes
+more than 0.5 s without handling events:
+
+```
+xvfb-run python tests/gui_stress.py 11000 --skip
+```
