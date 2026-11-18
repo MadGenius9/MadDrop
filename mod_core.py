@@ -1689,15 +1689,21 @@ class _Conn:
         while True:
             if eng.cancel.is_set():
                 raise CancelledError()
+            logged_in = False
             try:
                 self.ensure()
+                logged_in = True
                 return fn()
             except CancelledError:
                 raise
             except Exception as e:
                 if eng.cancel.is_set():
                     raise CancelledError()
-                if not is_retryable(e, self.connected_before) or attempt >= eng.retries:
+                # "530 not logged in" on a connection that WAS logged in: the server dropped the
+                # session's login (an idle logout, a server restart behind a proxy). Reconnecting
+                # logs in again; if that login is refused, ensure() raises 530 and it is fatal.
+                relogin = logged_in and isinstance(e, ftplib.error_perm) and str(e).startswith('530')
+                if not (relogin or is_retryable(e, self.connected_before)) or attempt >= eng.retries:
                     raise
                 attempt += 1
                 delay = min(30.0, eng.retry_delay * 2 ** (attempt - 1))

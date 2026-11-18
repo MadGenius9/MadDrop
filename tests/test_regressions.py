@@ -276,6 +276,31 @@ check('vsftpd-style bare 550 on an existing folder: MKD + one CWD', made is Fals
 v.close()
 core._FtpLog.putline = _orig_putline
 
+
+# ------------------------------------------------------------- 8. a session that loses its login
+class LosesLogin(core.FtpRemote):
+    hit = []
+
+    def upload(self, *a, **k):
+        if not LosesLogin.hit:
+            LosesLogin.hit.append(1)
+            raise ftplib.error_perm('530 Log in with USER and PASS first.')
+        return super().upload(*a, **k)
+
+
+pc8 = os.path.join(D, 'pc8', 'Relogin')
+for i in range(3):
+    put(os.path.join(pc8, f'r{i}.xml'), b'r' * (i + 1))
+res = core.Uploader(lambda: LosesLogin(S), Logs(), retry_delay=0.1, workers=1).run([pc8], '/')
+check('530 on a logged-in connection reconnects and carries on (not fatal)',
+      LosesLogin.hit and not res.failed and len(res.uploaded) == 3, res.summary())
+bad = core.ConnectionSettings('FTP', '127.0.0.1', S.port, 'u', 'wrong-password')
+try:
+    core.Uploader(lambda: core.make_remote(bad), Logs(), retry_delay=0.1, workers=1).run([pc8], '/')
+    check('a wrong password still stops at once', False)
+except ftplib.error_perm as e:
+    check('a wrong password still stops at once', str(e).startswith('530'), str(e))
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')
