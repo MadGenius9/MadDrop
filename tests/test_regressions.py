@@ -301,6 +301,149 @@ try:
 except ftplib.error_perm as e:
     check('a wrong password still stops at once', str(e).startswith('530'), str(e))
 
+# ------------------------------------------------------------- 9. names that are not UTF-8
+import socket          # noqa: E402
+import socketserver    # noqa: E402
+
+RAW = {b'/Mods/ok.xml': b'ok', b'/Mods/Caf\xe9.xml': b'latin-1 name', '/Mods/Привет.xml'.encode(): b'utf-8 name'}
+SEEN = []
+
+
+class RawFtp(socketserver.StreamRequestHandler):
+    """A tiny FTP server that sends names as the raw bytes on its disk (like vsftpd)."""
+    def reply(self, line):
+        self.wfile.write(line + b'\r\n')
+
+    def data(self):
+        conn, _ = self.pasv.accept()
+        self.pasv.close()
+        return conn
+
+    def handle(self):
+        mlsd = self.server.mlsd
+        self.reply(b'220 raw')
+        for line in self.rfile:
+            cmd, _, arg = line.rstrip(b'\r\n').partition(b' ')
+            cmd = cmd.upper()
+            SEEN.append(line)
+            if cmd == b'USER':
+                self.reply(b'331 pass')
+            elif cmd == b'PASS':
+                self.reply(b'230 in')
+            elif cmd == b'FEAT':
+                self.reply(b'211-x\r\n MDTM\r\n SIZE\r\n' + (b' MLST type*;size*;modify*;\r\n' if mlsd else b'') + b'211 end')
+            elif cmd in (b'OPTS', b'TYPE'):
+                self.reply(b'200 ok')
+            elif cmd == b'PWD':
+                self.reply(b'257 "/"')
+            elif cmd == b'CWD':
+                self.reply(b'250 ok' if arg in (b'/', b'/Mods') else b'550 no')
+            elif cmd == b'PASV':
+                self.pasv = socket.socket()
+                self.pasv.bind(('127.0.0.1', 0))
+                self.pasv.listen(1)
+                port = self.pasv.getsockname()[1]
+                self.reply(b'227 ok (127,0,0,1,%d,%d)' % (port >> 8, port & 255))
+            elif cmd in (b'MLSD', b'LIST'):
+                self.reply(b'150 here')
+                conn = self.data()
+                for path, body in RAW.items():
+                    name = path.rsplit(b'/', 1)[1]
+                    if cmd == b'MLSD':
+                        conn.sendall(b'type=file;size=%d;modify=20260101000000; %s\r\n' % (len(body), name))
+                    else:
+                        conn.sendall(b'-rw-r--r--   1 u g %8d Jan  1  2026 %s\r\n' % (len(body), name))
+                conn.close()
+                self.reply(b'226 done')
+            elif cmd == b'RETR':
+                if arg not in RAW:
+                    self.pasv.close()
+                    self.reply(b'550 no such file')
+                    continue
+                self.reply(b'150 here')
+                conn = self.data()
+                conn.sendall(RAW[arg])
+                conn.close()
+                self.reply(b'226 done')
+            elif cmd == b'QUIT':
+                self.reply(b'221 bye')
+                return
+            else:
+                self.reply(b'502 no')
+
+
+for mlsd in (True, False):
+    raw = socketserver.ThreadingTCPServer(('127.0.0.1', 0), RawFtp)
+    raw.daemon_threads = True
+    raw.mlsd = mlsd
+    threading.Thread(target=raw.serve_forever, daemon=True).start()
+    RS = core.ConnectionSettings('FTP', '127.0.0.1', raw.server_address[1], 'u', 'p')
+    kind = 'MLSD' if mlsd else 'LIST'
+    r = core.make_remote(RS)
+    r.connect()
+    try:
+        names = sorted(e.name for e in r.listdir('/Mods'))
+        check(f'{kind}: a listing with a non-UTF-8 name works and keeps the UTF-8 ones', len(names) == 3 and
+              'Привет.xml' in names, names)
+        latin = next(n for n in names if n.startswith('Caf'))
+        check(f'{kind}: that file can still be fetched (its exact bytes go back to the server)',
+              r.read_range('/Mods/' + latin, 0, 100) == b'latin-1 name')
+        check(f'{kind}: the connection is fine afterwards', r.read_range('/Mods/ok.xml', 0, 10) == b'ok')
+    except Exception as e:
+        check(f'{kind}: non-UTF-8 names', False, repr(e))
+    r.close()
+    dl8 = os.path.join(D, 'dl8_' + kind)
+    res = core.Downloader(lambda: core.make_remote(RS), Logs(), retry_delay=0.1, workers=1).run(
+        [('/Mods', True, 0, None)], dl8)
+    got = sorted(os.listdir(os.path.join(dl8, 'Mods')))
+    check(f'{kind}: download saves it with a readable name (Caf\xe9.xml)',
+          not res.failed and 'Caf\xe9.xml' in got and read(os.path.join(dl8, 'Mods', 'Caf\xe9.xml')) == b'latin-1 name',
+          (got, res.failed))
+    raw.shutdown()
+    raw.server_close()
+
+# ------------------------------------------------------------- 10. a refused extra connection
+class SlowRefused(core.FtpRemote):
+    def connect(self):
+        time.sleep(0.5)
+        raise socket.timeout('timed out')
+
+
+made = []
+
+
+def factory():
+    made.append(1)
+    return core.make_remote(S) if len(made) == 1 else SlowRefused(S)
+
+
+pc10 = os.path.join(D, 'pc10', 'Race')
+for i in range(2):
+    put(os.path.join(pc10, f'race{i}.xml'), b'r' * (i + 1))
+rep10 = Logs()
+# single files (no folder task first in the queue): connection 2 takes one, fails after 0.5 s and
+# puts it back - by then connection 1 has finished the other one
+res = core.Uploader(factory, rep10, retry_delay=0.1, retries=0, workers=2).run(
+    [os.path.join(pc10, 'race0.xml'), os.path.join(pc10, 'race1.xml')], '/Race')
+check('a file put back by a connection that could not open is still uploaded',
+      sorted(res.uploaded) == ['race0.xml', 'race1.xml'] and not res.failed, (res.uploaded, res.failed))
+
+
+# safety net: a task nobody can take is reported, never silently dropped
+eng = core.Uploader(lambda: core.make_remote(S), Logs(), workers=1)
+eng._reset()
+eng._made = set()
+eng._plan = core.Plan()
+eng.remote_base = '/'
+r10 = core.Result()
+eng.res = r10
+eng.q.append(core.FileTask(os.path.join(pc10, 'race0.xml'), '/Race/race0.xml', 1, 0, 'Race/race0.xml'))
+eng.stop = True          # workers stop at once, the task stays queued
+eng.scan_finished = True
+eng._execute(None, r10)
+check('a task left in the queue at the end is reported as failed, not dropped',
+      [f[0] for f in r10.failed] == ['Race/race0.xml'], r10.failed)
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')

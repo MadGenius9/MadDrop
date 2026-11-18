@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+import codecs
 import errno
 import hashlib
 import collections
@@ -605,6 +606,49 @@ def _part_remove(tmp: str):
 
 
 # -------------------------------------------------------------------------------------- FTP
+# FTP names are bytes; most servers send UTF-8, some send their own codepage (Windows-1252 ...).
+# This codec is UTF-8, except that bytes which are not UTF-8 survive as placeholder characters
+# (surrogateescape, as Python does for Linux file names) and are sent back as the same bytes.
+# So a listing never breaks on such a name, and RETR/DELE/RNFR of it still find the file.
+FTP_ENCODING = 'utf-8-maddrop'
+
+
+class _SescEncoder(codecs.IncrementalEncoder):
+    def __init__(self, errors='strict'):
+        super().__init__('surrogateescape')
+
+    def encode(self, input, final=False):
+        return codecs.utf_8_encode(input, self.errors)[0]
+
+
+class _SescDecoder(codecs.BufferedIncrementalDecoder):
+    def __init__(self, errors='strict'):
+        super().__init__('surrogateescape')
+
+    _buffer_decode = staticmethod(codecs.utf_8_decode)
+
+
+def _ftp_codec(name):
+    if name.replace('-', '_') != 'utf_8_maddrop':
+        return None
+    return codecs.CodecInfo(
+        name=FTP_ENCODING,
+        encode=lambda s, errors='strict': codecs.utf_8_encode(s, 'surrogateescape'),
+        decode=lambda b, errors='strict': codecs.utf_8_decode(b, 'surrogateescape', True),
+        incrementalencoder=_SescEncoder, incrementaldecoder=_SescDecoder)
+
+
+codecs.register(_ftp_codec)
+
+
+def local_name(name: str) -> str:
+    """The name to save a server file under on this PC. A name that was not UTF-8 on the server
+    (it holds placeholder characters) is read as Windows-1252 - the usual case: 'Caf\xe9' -> 'Café'."""
+    if not any('\udc80' <= ch <= '\udcff' for ch in name):
+        return name
+    return name.encode('utf-8', 'surrogateescape').decode('cp1252', 'replace')
+
+
 class FtpOpError(ftplib.error_perm):
     """An FTP command was refused. Remembers WHICH command and path, so the message
     can say exactly what failed (str() is still the plain server reply)."""
@@ -768,9 +812,9 @@ class FtpRemote(Remote):
             # game hosts mostly use self-signed certificates
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            ftp = LoggedFTPTLS(context=ctx, timeout=s.timeout, encoding='utf-8')
+            ftp = LoggedFTPTLS(context=ctx, timeout=s.timeout, encoding=FTP_ENCODING)
         else:
-            ftp = LoggedFTP(timeout=s.timeout, encoding='utf-8')
+            ftp = LoggedFTP(timeout=s.timeout, encoding=FTP_ENCODING)
         ftp.log_fn = lambda m: self.log(m)
         ftp.connect(s.host, s.port)
         try:
@@ -794,6 +838,12 @@ class FtpRemote(Remote):
             self._features = ftp.sendcmd('FEAT').upper()
         except Exception:
             self._features = ''
+        if 'UTF8' in self._features:
+            # FileZilla Server, IIS and others send names in their own codepage until asked
+            try:
+                ftp.sendcmd('OPTS UTF8 ON')
+            except Exception:
+                pass
         self.preserves_mtime = 'MFMT' in self._features
         self._mlsd_ok = self._use_mlsd and 'MLST' in self._features
         if self._mlsd_ok:
@@ -933,13 +983,10 @@ class FtpRemote(Remote):
             return False
 
     def _list_lines(self, arg_cmd: str) -> List[str]:
+        # names that are not UTF-8 come through as placeholders (see FTP_ENCODING), so a listing
+        # can't fail half-way and leave the server's reply unread
         lines = []
-        try:
-            self.ftp.retrlines(arg_cmd, lines.append)
-        except UnicodeDecodeError:
-            self.ftp.encoding = 'latin-1'
-            lines = []
-            self.ftp.retrlines(arg_cmd, lines.append)
+        self.ftp.retrlines(arg_cmd, lines.append)
         return lines
 
     def listdir(self, path):
@@ -1810,6 +1857,7 @@ class _Engine:
         self.files_total = self.bytes_total = 0
         self.files_done = self.done_bytes = 0
         self.inflight = 0
+        self.holding = 0          # tasks taken by a worker and not finished (they may be put back)
         self.conn_fail = 0
         self.live = 0
         self.scan_folders = self.scan_files = self.junk = 0
@@ -1882,24 +1930,34 @@ class _Engine:
         self.rep.log(f'Scan finished: {self.scan_folders} folder(s), {self.scan_files} file(s) found.{extra}')
 
     def _take(self, block: bool = True):
-        """Next task, or None when there will never be another (or we were told to stop)."""
+        """Next task, or None when there will never be another (or we were told to stop).
+        The caller must _release() every task it gets. While another worker still holds a task,
+        an idle worker keeps waiting: that task comes back to the queue if its worker cannot
+        open its connection, and someone has to be left to take it."""
         with self.cv:
             while True:
                 if self.stop or self.cancel.is_set():
                     return None
                 if self.q:
+                    self.holding += 1
                     return self.q.popleft()
                 if self._deferred:
                     # files set aside while a conflict dialog was open
                     if not self._ask_lock.locked() or self._sticky:
+                        self.holding += 1
                         return self._deferred.popleft()
                     if not block:
                         return None
                     self.cv.wait(0.1)
                     continue
-                if self.scan_finished or not block:
+                if not block or (self.scan_finished and self.holding == 0):
                     return None
                 self.cv.wait(0.1)
+
+    def _release(self):
+        with self.cv:
+            self.holding -= 1
+            self.cv.notify_all()
 
     def _defer(self, task):
         with self.cv:
@@ -1995,6 +2053,18 @@ class _Engine:
         if self.cancel_hit:
             res.cancelled = True
             self.rep.log('Cancelled by user.')
+        else:
+            # Nothing may be left behind unreported: a task still queued here was never done
+            # (every connection that could take it had gone) - count it as failed, not as done.
+            with self.cv:
+                left = list(self.q) + list(self._deferred)
+                self.q.clear()
+                self._deferred.clear()
+            left = [t for t in left if not isinstance(t, _DirTask)]
+            if left:
+                self.rep.log(f'{len(left)} file(s) were not attempted - no connection was left to take them. '
+                             f'Use Retry failed.')
+                self._not_attempted(left)
         res.junk_skipped = self.junk
 
     def _scan_only(self, scan):
@@ -2058,20 +2128,21 @@ class _Engine:
                         if self.cancel.is_set():
                             raise CancelledError()
                         return
-                if idx > 0 and not conn.connected:
-                    if not self._open_extra(conn, task):
-                        return
-                    if not counted:
-                        counted = True
-                        self._live(1)
-                    elif conn.connected:
-                        pass
-                while not self.prep_done.wait(0.05):
-                    if self.cancel.is_set():
-                        raise CancelledError()
-                    if self.stop:
-                        return
-                self._process(conn, task)
+                try:
+                    if idx > 0 and not conn.connected:
+                        if not self._open_extra(conn, task):
+                            return
+                        if not counted:
+                            counted = True
+                            self._live(1)
+                    while not self.prep_done.wait(0.05):
+                        if self.cancel.is_set():
+                            raise CancelledError()
+                        if self.stop:
+                            return
+                    self._process(conn, task)
+                finally:
+                    self._release()
         finally:
             if counted:
                 self._live(-1)
@@ -2847,11 +2918,11 @@ class Downloader(_Engine):
                 if e.is_dir:
                     subdirs.append(e)
                 else:
-                    t = DownTask(rjoin(rp, e.name), os.path.join(lp, e.name), e.size or 0, rl + '/' + e.name,
+                    t = DownTask(rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), e.size or 0, rl + '/' + e.name,
                                  e.mtime)
                     self._found(t, t.size, t.rel)
             for e in reversed(subdirs):
-                stack.append((rjoin(rp, e.name), os.path.join(lp, e.name), rl + '/' + e.name))
+                stack.append((rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), rl + '/' + e.name))
             self._scan_tick(rl)
             yield None
 
@@ -2871,9 +2942,9 @@ class Downloader(_Engine):
                     continue
                 is_dir, size = st.is_dir, st.size
             if is_dir:
-                yield from self._scan_remote_dir(conn, rpath, os.path.join(local_dir, name), name)
+                yield from self._scan_remote_dir(conn, rpath, os.path.join(local_dir, local_name(name)), name)
             else:
-                t = DownTask(rpath, os.path.join(local_dir, name), size or 0, name, mt)
+                t = DownTask(rpath, os.path.join(local_dir, local_name(name)), size or 0, name, mt)
                 self._found(t, t.size, t.rel)
                 self._scan_tick(name)
                 yield None
