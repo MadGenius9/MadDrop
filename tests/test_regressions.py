@@ -8,6 +8,7 @@ date, sync compare catches same-size edits, a failed listing is not taken as an 
 and one failed date-set doesn't switch dates off for the rest of the job."""
 import errno
 import ftplib
+import json
 import os
 import shutil
 import sys
@@ -676,6 +677,57 @@ res = core.Uploader(lambda: NoRenameOver(S), Logs(), workers=1, safe_overwrite=T
 check('safe overwrite: a stale backup from an earlier crash does not block it',
       not res.failed and read(srv_path('Safe', 'serverconfig.xml')) == big12 and safe_dir() == ['serverconfig.xml'],
       (res.failed, safe_dir()))
+
+# ------------------------------------------------------------- 14. data survives new versions
+import types                 # noqa: E402
+import moddrop_gui as gui    # noqa: E402
+
+real_sys, real_app_dir = core.sys, core.app_dir
+win_appdata = os.path.join(D, 'AppData', 'Roaming')
+os.environ['APPDATA'] = win_appdata
+core.sys = types.SimpleNamespace(platform='win32')
+try:
+    check('data lives in %APPDATA%\\MadDrop on Windows', core.data_dir() == Path(win_appdata) / 'MadDrop')
+    port = Path(D) / 'usbstick'
+    port.mkdir()
+    (port / core.PORTABLE_MARKER).write_text('')
+    core.app_dir = lambda: port
+    check('portable.txt keeps data next to the app', core.data_dir() == port)
+finally:
+    core.sys, core.app_dir = real_sys, real_app_dir
+
+# a PC where v2 and v3 were unzipped in Downloads (info typed into v3 last), now v4 starts
+fake_home = Path(D) / 'home'
+dl_dir = fake_home / 'Downloads'
+for ver, sites, age in (('v2', {'Old': {'host': 'a'}}, 7200), ('v3', {'My server': {'host': 'b'}}, 60)):
+    f = dl_dir / f'MadDrop-{ver}-source' / 'MadDrop'
+    f.mkdir(parents=True)
+    (f / core.PROFILE_FILE_NAME).write_text(json.dumps({'profiles': sites, 'settings': {'conflict': 'skip'}}))
+    (f / core.KNOWN_HOSTS_FILE_NAME).write_text('{"sftp|b|22": {"fp": "x"}}')
+    for x in f.iterdir():
+        os.utime(x, (time.time() - age,) * 2)
+app_v4 = dl_dir / 'MadDrop-v4-source' / 'MadDrop'
+app_v4.mkdir(parents=True)
+data14 = Path(D) / 'appdata14'
+data14.mkdir()
+old_home = os.environ.get('HOME')
+os.environ['HOME'] = str(fake_home)
+try:
+    gui._adopt_old_data(app_v4, data14)
+    got14 = json.loads((data14 / core.PROFILE_FILE_NAME).read_text())
+    check('first start of a new version brings the latest saved sites and settings along',
+          got14['profiles'] == {'My server': {'host': 'b'}} and got14['settings']['conflict'] == 'skip', got14)
+    check('trusted servers come along too', (data14 / core.KNOWN_HOSTS_FILE_NAME).is_file())
+    # typed into v4 since; an older copy elsewhere must not replace it on the next start
+    (data14 / core.PROFILE_FILE_NAME).write_text(json.dumps({'profiles': {'Added in v4': {}}}))
+    gui._adopt_old_data(app_v4, data14)
+    check('later starts never overwrite what is already saved',
+          'Added in v4' in json.loads((data14 / core.PROFILE_FILE_NAME).read_text())['profiles'])
+finally:
+    if old_home is None:
+        os.environ.pop('HOME', None)
+    else:
+        os.environ['HOME'] = old_home
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)

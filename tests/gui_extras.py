@@ -139,10 +139,10 @@ app._save_settings()
 
 # headless run (what Windows Task Scheduler calls)
 os.environ['MADDROP_HOME'] = D
-core_app_dir = core.app_dir
-core.app_dir = lambda: Path(D)
+core_data_dir = core.data_dir
+core.data_dir = lambda: Path(D)     # where the headless run finds the settings and writes its log
 rc = mad_backup.cli('cmp')
-core.app_dir = core_app_dir
+core.data_dir = core_data_dir
 check('MadDrop --backup "cmp" works without the window', rc == 0,
       open(os.path.join(D, 'maddrop_backup.log')).read().strip().splitlines()[-1])
 

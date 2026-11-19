@@ -49,15 +49,22 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
 
 ## Your data
 
-These files sit next to `MadDrop.exe`:
+Your data is kept in `%APPDATA%\MadDrop` (for example `C:\Users\you\AppData\Roaming\MadDrop`).
+It stays there whichever folder MadDrop runs from, so a new version unzipped somewhere else
+still has everything:
 
 - `mod_uploader_profiles.json`: sites, encrypted passwords and settings. ModDrop used the same file.
 - `moddrop_queue.json`: unfinished transfers.
 - `maddrop_known_hosts.json`: trusted servers.
+- `maddrop_backup.log`: the log of scheduled backups that ran without the window.
 
-On first start, MadDrop looks for an old ModDrop profiles file in the folder above it, in
-Downloads, on the Desktop and in Documents (and one folder down in each). If it finds one, it
-copies it in, so your sites come along.
+On first start with nothing there yet, MadDrop copies these files from the most recently used
+earlier copy it finds. It looks in its own folder and the folders around it, then in Downloads,
+on the Desktop and in Documents (also under OneDrive), up to three folders down. Saved passwords
+come along too, because they are encrypted for your Windows account, not for a folder.
+
+To keep everything next to `MadDrop.exe` instead (for a USB stick), put an empty file named
+`portable.txt` next to it.
 
 ## Build the Windows app
 

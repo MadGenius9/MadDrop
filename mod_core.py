@@ -97,7 +97,7 @@ class TrustError(Exception):
 
 
 class TrustStore:
-    """Remembered server identities (like ssh's known_hosts), saved next to the app as JSON:
+    """Remembered server identities (like ssh's known_hosts), saved in data_dir() as JSON:
     {"sftp|host|port": {"fp": "SHA256:...", "type": "ssh-ed25519", "added": 1731700000}, ...}"""
 
     def __init__(self, path: Optional[Path] = None):
@@ -106,7 +106,7 @@ class TrustStore:
         self._lock = threading.Lock()
 
     def _file(self) -> Path:
-        return Path(self.path) if self.path else app_dir() / KNOWN_HOSTS_FILE_NAME
+        return Path(self.path) if self.path else data_dir() / KNOWN_HOSTS_FILE_NAME
 
     def _load(self) -> dict:
         if self._data is None:
@@ -3385,6 +3385,27 @@ def app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+PORTABLE_MARKER = 'portable.txt'
+
+
+def data_dir() -> Path:
+    """Where sites, passwords, settings, the transfer queue and trusted servers live: one fixed
+    place per Windows user (%APPDATA%\\MadDrop), whichever folder MadDrop runs from - so a new
+    version unzipped somewhere else still has everything. An empty portable.txt next to the app
+    keeps them next to the app instead (for a USB stick)."""
+    if (app_dir() / PORTABLE_MARKER).exists():
+        return app_dir()
+    if sys.platform == 'win32' and os.environ.get('APPDATA'):
+        d = Path(os.environ['APPDATA']) / 'MadDrop'
+    else:
+        d = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'MadDrop'
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    except OSError:
+        return app_dir()
+
+
 PROFILE_FILE_NAME = 'mod_uploader_profiles.json'
 
 PRESETS = {
@@ -3405,7 +3426,7 @@ PRESETS = {
 
 class ProfileStore:
     def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else app_dir() / PROFILE_FILE_NAME
+        self.path = Path(path) if path else data_dir() / PROFILE_FILE_NAME
         self.data = {'last_profile': '', 'profiles': {}}
         self.load()
 

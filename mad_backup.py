@@ -227,7 +227,7 @@ def cli(name: str) -> int:
     store = mod_sites.SiteStore()
     jobs = (store.data.get('settings') or {}).get('backups') or []
     job = next((j for j in jobs if j.get('name') == name), None)
-    log_path = core.app_dir() / 'maddrop_backup.log'
+    log_path = core.data_dir() / 'maddrop_backup.log'
     with open(log_path, 'a', encoding='utf-8') as fh:
         fh.write(f'\n=== {datetime.now():%Y-%m-%d %H:%M} backup "{name}" ===\n')
         if job is None:

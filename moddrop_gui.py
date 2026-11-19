@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import itertools
+import json
 import ftplib
 import os
 import posixpath
@@ -1690,8 +1691,9 @@ class App(*_BASES):
         except Exception:
             traceback.print_exc()
         if ADOPTED:
-            self.toast('Your ModDrop sites came along', f'Copied your saved sites from {ADOPTED} - '
-                       f'passwords, folders and notes included.', 'success')
+            self.toast('Your saved sites came along', f'Copied your sites, passwords and settings from {ADOPTED}. '
+                       f'From now on they are kept in {core.data_dir()}, so new versions find them '
+                       f'wherever you unzip them.', 'success')
         if self.settings.get('check_updates', True):
             self.after(4000, lambda: self.check_updates(manual=False))
         self._backup_after = self.after(20000, self._backup_tick)
@@ -4250,32 +4252,75 @@ class BackupForm(Dialog):
 ADOPTED = ''
 
 
-def _adopt_old_data():
-    """First start of MadDrop next to no saved sites: look for a ModDrop profiles file nearby
-    (the folder above, Downloads, Desktop, Documents - and one folder down in each) and copy it in."""
-    global ADOPTED
-    home = core.app_dir()
-    want = home / core.PROFILE_FILE_NAME
-    if want.exists():
-        return
-    bases = [home.parent, Path.home() / 'Downloads', Path.home() / 'Desktop', Path.home() / 'Documents']
-    cands = []
-    for b in bases:
+SEARCH_DEPTH = 3          # folders below each place searched for earlier saved data
+SEARCH_LIMIT = 20000      # folders looked at, at most (first start only - keeps it quick)
+
+
+def _find_old_data(home: Path, data: Path) -> Optional[Path]:
+    """The folder holding the most recently used sites file of an earlier MadDrop / ModDrop:
+    this program's folder and the ones around it, then Downloads, Desktop and Documents (also
+    under OneDrive), up to SEARCH_DEPTH folders down - unzipped versions sit in folders like
+    Downloads\\MadDrop-v3-source\\MadDrop."""
+    up = Path.home()
+    places = [home, home.parent, home.parent.parent]
+    for name in ('Downloads', 'Desktop', 'Documents'):
+        places += [up / name, up / 'OneDrive' / name]
+    found, seen, budget = [], set(), [SEARCH_LIMIT]
+
+    def walk(d: Path, depth: int):
+        if budget[0] <= 0 or depth < 0:
+            return
         try:
-            cands.append(b / core.PROFILE_FILE_NAME)
-            cands += sorted(b.glob('*/' + core.PROFILE_FILE_NAME))
+            key = d.resolve()
         except OSError:
-            continue
-    found = [c for c in cands if c.is_file() and c.parent != home]
-    if not found:
+            return
+        if key in seen or key == data.resolve():
+            return
+        seen.add(key)
+        budget[0] -= 1
+        f = d / core.PROFILE_FILE_NAME
+        try:
+            if f.is_file():
+                found.append(f)
+            subs = [e for e in os.scandir(d) if e.is_dir(follow_symlinks=False) and not e.name.startswith('.')]
+        except OSError:
+            return
+        for e in subs:
+            walk(Path(e.path), depth - 1)
+    for p in places:
+        walk(p, SEARCH_DEPTH)
+
+    def has_sites(f: Path) -> bool:
+        try:
+            with open(f, encoding='utf-8') as fh:
+                return bool((json.load(fh) or {}).get('profiles'))
+        except (OSError, ValueError, AttributeError):
+            return False
+    good = [f for f in found if has_sites(f)] or found
+    if not good:
+        return None
+    return max(good, key=lambda f: f.stat().st_mtime).parent
+
+
+def _adopt_old_data(home: Optional[Path] = None, data: Optional[Path] = None):
+    """First start with nothing in data_dir(): copy in the saved sites, passwords, settings,
+    unfinished transfers and trusted servers of the most recently used earlier copy, so a new
+    version (or a fresh unzip) starts with everything already there. Passwords come along too:
+    they are encrypted for the Windows account, not for a folder."""
+    global ADOPTED
+    home = home or core.app_dir()
+    data = data or core.data_dir()
+    if (data / core.PROFILE_FILE_NAME).exists():
         return
-    src = max(found, key=lambda c: c.stat().st_mtime)
+    src = _find_old_data(home, data)
+    if src is None:
+        return
     import shutil
     try:
         for name in (core.PROFILE_FILE_NAME, mt.QUEUE_FILE_NAME, core.KNOWN_HOSTS_FILE_NAME):
-            if (src.parent / name).is_file() and not (home / name).exists():
-                shutil.copy2(src.parent / name, home / name)
-        ADOPTED = str(src.parent)
+            if (src / name).is_file() and not (data / name).exists():
+                shutil.copy2(src / name, data / name)
+        ADOPTED = str(src)
     except OSError:
         pass
 

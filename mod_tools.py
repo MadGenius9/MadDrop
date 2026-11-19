@@ -35,7 +35,7 @@ class JobStore:
     file at the next start was interrupted (app closed, PC off, connection never came back)."""
 
     def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else core.app_dir() / QUEUE_FILE_NAME
+        self.path = Path(path) if path else core.data_dir() / QUEUE_FILE_NAME
         self.lock = threading.Lock()
         self.jobs = {}
         self._load()
