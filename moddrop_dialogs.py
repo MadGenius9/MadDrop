@@ -173,6 +173,11 @@ class SiteManagerDialog(BigDialog):
         self.import_btn.pack(fill='x')
         Tooltip(self.import_btn, "Pick FileZilla's sitemanager.xml (folder: %APPDATA%\\FileZilla). "
                                  'Hosts, users, folders and passwords come across.')
+        self.import_md_btn = plain_btn(foot, app, 'Import from MadDrop…', self.import_maddrop)
+        self.import_md_btn.pack(fill='x', pady=(6, 0))
+        Tooltip(self.import_md_btn, 'Pick mod_uploader_profiles.json from an older MadDrop / ModDrop folder or a '
+                                    'backup. Sites, saved passwords, bookmarks and backup jobs come across; '
+                                    'nothing you already have is changed.')
 
         right = ctk.CTkFrame(self, fg_color='transparent')
         right.grid(row=0, column=1, sticky='nsew', padx=22, pady=(16, 14))
@@ -306,7 +311,10 @@ class SiteManagerDialog(BigDialog):
         self.v_remember.set(True)
         self.pw_note.configure(text='A password is saved (encrypted). Leave this empty to keep it, or type a new one.'
                                if has else 'No password saved for this site.')
-        self.msg.configure(text='')
+        # an import result stays visible through the selection it causes (the tree's select
+        # event comes back here a moment later)
+        keep = getattr(self, '_keep_msg', None)
+        self.msg.configure(text=keep[0], text_color=keep[1]) if keep else self.msg.configure(text='')
         if not from_tree:
             iid = self._iid_of(name)
             if iid:
@@ -450,6 +458,40 @@ class SiteManagerDialog(BigDialog):
             return
         self.import_from(path)
 
+    def import_maddrop(self):
+        start = os.path.join(os.path.expanduser('~'), 'Downloads')
+        path = filedialog.askopenfilename(
+            parent=self, title='Choose mod_uploader_profiles.json from an older MadDrop',
+            initialdir=start if os.path.isdir(start) else os.path.expanduser('~'),
+            filetypes=[('MadDrop sites', 'mod_uploader_profiles.json *.json'), ('All files', '*.*')])
+        if not path:
+            return None
+        return self.import_maddrop_from(path)
+
+    def import_maddrop_from(self, path: str):
+        try:
+            if self.store.vault.uses_master and not self.store.vault.unlocked:
+                self.app.ensure_vault(create=True)
+            res = self.store.import_maddrop(path)
+        except Exception as e:
+            self.msg.configure(text=f'Could not read that file: {e}', text_color=th.DANGER)
+            return None
+        self.app._refresh_profiles()
+        self.refresh(res.added[0] if res.added else None)
+        notes = [x for x in res.skipped if not x.endswith('already here')]
+        here = len(res.skipped) - len(notes)
+        text = f'Imported {len(res.added)} site(s).'
+        if here:
+            text += f' {here} were already here.'
+        if notes:
+            text += ' ' + '; '.join(notes[:3])
+        self._keep_msg = (text, th.OK if res.added else th.RUST)
+        self.msg.configure(text=text, text_color=self._keep_msg[1])
+        if res.added and res.added[0] in self.store.data['profiles']:
+            self.select_site(res.added[0])
+        self.after(1500, lambda: setattr(self, '_keep_msg', None))
+        return res
+
     def import_from(self, path: str):
         try:
             if self.store.vault.uses_master and not self.store.vault.unlocked:
@@ -461,10 +503,12 @@ class SiteManagerDialog(BigDialog):
         self.app._refresh_profiles()
         self.refresh(res.added[0] if res.added else None)
         extra = f' {len(res.skipped)} not imported: ' + '; '.join(res.skipped[:3]) if res.skipped else ''
-        self.msg.configure(text=f'Imported {len(res.added)} site(s) into the folder “FileZilla import”.{extra}',
-                           text_color=th.OK if res.added else th.RUST)
+        self._keep_msg = (f'Imported {len(res.added)} site(s) into the folder “FileZilla import”.{extra}',
+                          th.OK if res.added else th.RUST)
+        self.msg.configure(text=self._keep_msg[0], text_color=self._keep_msg[1])
         if res.added:
             self.select_site(res.added[0])
+        self.after(1500, lambda: setattr(self, '_keep_msg', None))
         return res
 
 

@@ -729,6 +729,52 @@ finally:
     else:
         os.environ['HOME'] = old_home
 
+# ------------------------------------------------------------- 15. Import from MadDrop…
+old_file = Path(D) / 'old_copy' / core.PROFILE_FILE_NAME
+old_file.parent.mkdir()
+old_file.write_text(json.dumps({
+    'profiles': {
+        'My server': {'protocol': 'FTP', 'host': 'Game.Example', 'port': 8821, 'username': 'chuck',
+                      'folder': 'Game servers', 'notes': 'mods in /Mods', 'password': 'hunter2'},
+        'Test box': {'protocol': 'SFTP', 'host': 'test.example', 'port': 22, 'username': 'me',
+                     'password_enc': 'fernet:not-readable-here'},
+        'Dupe': {'protocol': 'SFTP', 'host': 'already.example', 'port': 22, 'username': 'x', 'password': 'pw'}},
+    'folders': ['Game servers'],
+    'settings': {'bookmarks': {'FTP|game.example|8821|chuck': ['/Mods', '/Saves']},
+                 'backups': [{'id': 'b1', 'name': 'nightly', 'site': 'My server', 'remote': '/Saves',
+                              'local': 'C:/bk', 'windows_task': True}]}}))
+new_store = mod_sites.SiteStore(Path(D) / 'new_data' / core.PROFILE_FILE_NAME, backend='master')
+(Path(D) / 'new_data').mkdir()
+new_store.vault.set_master('pw')
+new_store.put_site('Mine already', {'protocol': 'SFTP', 'host': 'already.example', 'port': 22, 'username': 'x'})
+res15 = new_store.import_maddrop(old_file)
+again = mod_sites.SiteStore(new_store.path, backend='master')
+again.vault.unlock('pw')
+check('import: sites come across with folder and notes',
+      'My server' in again.data['profiles'] and again.data['profiles']['My server']['notes'] == 'mods in /Mods'
+      and 'Game servers' in again.data['folders'], sorted(again.data['profiles']))
+check('import: the saved password comes across (and is encrypted, not plain)',
+      again.password('My server') == 'hunter2' and 'password' not in again.data['profiles']['My server'])
+check('import: a password this PC cannot read is skipped with a note, the site still comes',
+      'Test box' in again.data['profiles'] and not again.has_password('Test box')
+      and any('Test box' in x and 'password' in x for x in res15.skipped), res15.skipped)
+check('import: a site you already have is not duplicated, but gets its missing password',
+      'Dupe' not in again.data['profiles'] and again.password('Mine already') == 'pw', sorted(again.data['profiles']))
+check('import: bookmarks and backup jobs come across (scheduled-task flag off until set up again)',
+      again.data['settings']['bookmarks']['FTP|game.example|8821|chuck'] == ['/Mods', '/Saves']
+      and again.data['settings']['backups'][0]['site'] == 'My server'
+      and again.data['settings']['backups'][0]['windows_task'] is False)
+again.import_maddrop(old_file)
+check('import: importing the same file twice adds nothing', sorted(mod_sites.SiteStore(new_store.path).data['profiles'])
+      == sorted(again.data['profiles']) and len(again.data['settings']['backups']) == 1)
+try:
+    bad = Path(D) / 'not_sites.json'
+    bad.write_text('{"hello": 1}')
+    again.import_maddrop(bad)
+    check('import: a file that is not a sites file is refused clearly', False)
+except ValueError as e:
+    check('import: a file that is not a sites file is refused clearly', 'sites file' in str(e), str(e))
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')

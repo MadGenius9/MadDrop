@@ -322,6 +322,78 @@ class SiteStore(core.ProfileStore):
             node(self.data['profiles'][name].get('folder', ''))['sites'].append(name)
         return root
 
+    # -- another MadDrop / ModDrop profiles file ---------------------------------------------
+    def import_maddrop(self, source) -> ImportResult:
+        """Bring in the sites (with folders, notes and saved passwords), bookmarks and backup jobs
+        of another mod_uploader_profiles.json - an older copy, a backup, another folder. A site
+        that is already here (same protocol, host, port and user) is left alone, except that it
+        gets the saved password if it has none. Nothing here is overwritten."""
+        import json
+        with open(source, 'r', encoding='utf-8') as fh:
+            other = json.load(fh)
+        if not isinstance(other, dict) or not isinstance(other.get('profiles'), dict):
+            raise ValueError('That is not a MadDrop / ModDrop sites file (mod_uploader_profiles.json).')
+        res = ImportResult()
+
+        def ident(p: dict):
+            return (str(p.get('protocol', '')).upper(), str(p.get('host', '')).lower(), str(p.get('port', '')),
+                    str(p.get('username', '')))
+        mine = {ident(p): n for n, p in self.data['profiles'].items()}
+        renamed = {}
+        for name, prof in other['profiles'].items():
+            if not isinstance(prof, dict):
+                continue
+            token = self._usable_password(prof)
+            have = mine.get(ident(prof))
+            if have is not None:
+                if token and not self.data['profiles'][have].get('password_enc'):
+                    self.data['profiles'][have]['password_enc'] = token
+                    res.added.append(f'{have} (password)')
+                else:
+                    res.skipped.append(f'{name}: already here')
+                renamed[name] = have
+                continue
+            new = self.unique_name(name)
+            renamed[name] = new
+            p = {k: prof[k] for k in SITE_FIELDS if k in prof}
+            p['folder'] = str(p.get('folder', '')).strip('/ ')
+            if token:
+                p['password_enc'] = token
+            elif prof.get('password_enc') or prof.get('password'):
+                res.skipped.append(f'{new}: password not brought over (type it once)')
+            self._ensure_folder(p['folder'])
+            self.data['profiles'][new] = p
+            mine[ident(p)] = new
+            res.added.append(new)
+        for f in other.get('folders') or []:
+            if isinstance(f, str):
+                self._ensure_folder(f.strip('/ '))
+        theirs = other.get('settings') if isinstance(other.get('settings'), dict) else {}
+        mine_set = self.data.setdefault('settings', {})
+        for key, marks in (theirs.get('bookmarks') or {}).items():
+            have = mine_set.setdefault('bookmarks', {}).setdefault(key, [])
+            have.extend(m for m in marks if m not in have)
+        ids = {j.get('id') for j in mine_set.get('backups') or []}
+        for job in theirs.get('backups') or []:
+            if isinstance(job, dict) and job.get('id') not in ids and job.get('site') in renamed:
+                mine_set.setdefault('backups', []).append(dict(job, site=renamed[job['site']], windows_task=False))
+        self.save()
+        return res
+
+    def _usable_password(self, prof: dict) -> Optional[str]:
+        """The site's saved password as a token this vault can read, or None. DPAPI tokens work
+        for the same Windows user on the same PC; an old plain-text password is encrypted now."""
+        tok = prof.get('password_enc')
+        try:
+            if tok:
+                self.vault.decrypt(tok)
+                return tok
+            if prof.get('password'):
+                return self.vault.encrypt(prof['password'])
+        except Exception:
+            return None
+        return None
+
     # -- FileZilla ---------------------------------------------------------------------------
     def import_filezilla(self, source, into_folder: str = 'FileZilla import') -> ImportResult:
         """`source`: path to sitemanager.xml, or the XML text. Returns what was added / skipped."""
