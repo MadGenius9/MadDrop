@@ -60,6 +60,14 @@ servers; `--latency 50` adds 50 ms per reply and times each step:
 python tests/ftp_roundtrips.py --list-only --latency 50
 ```
 
+`ftp_speed.py` times uploads of many small files (and one big file) at 3, 6 and 10 connections
+through `latency_proxy.py`, a relay that delays every packet like a far-away server (40 ms round
+trip by default):
+
+```
+python tests/ftp_speed.py --rtt 40 --files 300
+```
+
 `gui_stress.py` starts its own FTP server and uploads 11,000 tiny files through the real window
 (`--skip` runs it again in Sync mode so every file is skipped). It fails if the window ever goes
 more than 0.5 s without handling events:

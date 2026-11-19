@@ -712,6 +712,9 @@ class FtpOpError(ftplib.error_perm):
         return s
 
 
+_EARLY_REFUSED = set()        # (host, port) of servers that want the data connection before the command
+
+
 class _FtpLog:
     """Mixin for ftplib.FTP / FTP_TLS: sends every command and reply line to log_fn, and
     skips commands that would change nothing (TYPE / CWD / OPTS MLST to what is already set)
@@ -759,17 +762,46 @@ class _FtpLog:
         elif up.startswith('OPTS MLST'):
             self.mlst_opts = up
 
+    # -- pipelining: a command whose answer can wait --------------------------------------------
+    # Each FTP command costs a round trip to the server. A command that nothing waits on (the date
+    # of the file just uploaded) is sent at once and its reply is read just before the next
+    # command's reply, so the two share one round trip.
+    _pending = None
+
+    def send_later(self, cmd: str, on_error: Optional[Callable[[str, BaseException], None]] = None):
+        self.putcmd(cmd)
+        if self._pending is None:
+            self._pending = collections.deque()
+        self._pending.append((cmd, on_error))
+
+    def drain(self):
+        """Read the replies of commands sent with send_later (in order). A refusal goes to that
+        command's on_error; a dead connection raises as usual."""
+        while self._pending:
+            cmd, on_error = self._pending.popleft()
+            try:
+                self.getresp()
+            except (ftplib.error_reply, ftplib.error_temp, ftplib.error_perm) as e:
+                if on_error is not None:
+                    on_error(cmd, e)
+
     def sendcmd(self, cmd):
         if self._redundant(cmd):
             return '200 (already set)'
-        resp = super().sendcmd(cmd)
+        self.putcmd(cmd)
+        self.drain()
+        resp = self.getresp()
         self._after_ok(cmd)
         return resp
 
     def voidcmd(self, cmd):
         if self._redundant(cmd):
             return '200 (already set)'
-        resp = super().voidcmd(cmd)
+        self.putcmd(cmd)
+        self.drain()
+        resp = self.getresp()
+        if resp[:1] != '2':
+            raise ftplib.error_reply(resp)
         self._after_ok(cmd)
         return resp
 
@@ -781,8 +813,55 @@ class _FtpLog:
         self.cur_dir = dirname if dirname.startswith('/') else None
         return resp
 
+    # The transfer command (STOR, RETR, LIST ...) goes out while the data connection is being made,
+    # instead of after: the server's "150 ready" and the TCP connect then take one round trip
+    # between them, not two. A server that answers 425 to that order gets the classic order from
+    # then on.
+    early_cmd = True
+    early_key = None          # (host, port): servers that refused this order, for every connection
+
+    def _early_off(self):
+        self.early_cmd = False
+        if self.early_key is not None:
+            _EARLY_REFUSED.add(self.early_key)
+
+    def _open_data(self, cmd, rest=None):
+        if not (self.passiveserver and self.early_cmd):
+            return ftplib.FTP.ntransfercmd(self, cmd, rest)
+        host, port = self.makepasv()
+        if rest is not None:
+            self.sendcmd('REST %s' % rest)
+        self.putcmd(cmd)
+        try:
+            conn = socket.create_connection((host, port), self.timeout, source_address=self.source_address)
+        except OSError:
+            # the server waits for this data connection and answers the command with an error
+            # when it gives up: read that, so the replies stay in step
+            self._early_off()
+            try:
+                self.getresp()
+            except Exception:
+                pass
+            raise
+        try:
+            resp = self.getresp()
+            if resp[0] == '2':
+                resp = self.getresp()
+            if resp[0] != '1':
+                raise ftplib.error_reply(resp)
+        except ftplib.error_temp as e:
+            if str(e)[:3] in ('425', '426'):
+                self._early_off()
+            conn.close()
+            raise
+        except BaseException:
+            conn.close()
+            raise
+        size = ftplib.parse150(resp) if resp[:3] == '150' else None
+        return conn, size
+
     def ntransfercmd(self, cmd, rest=None):
-        conn, size = super().ntransfercmd(cmd, rest)
+        conn, size = self._open_data(cmd, rest)
         self.data_sock = conn
         return conn, size
 
@@ -809,7 +888,7 @@ class LoggedFTPTLS(_FtpLog, ftplib.FTP_TLS):
     plain Python ftplib does not do this, which is why some FTPS servers list nothing."""
 
     def ntransfercmd(self, cmd, rest=None):
-        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        conn, size = self._open_data(cmd, rest)
         if self._prot_p:
             session = getattr(self.sock, 'session', None)
             try:
@@ -864,6 +943,8 @@ class FtpRemote(Remote):
         else:
             ftp = LoggedFTP(timeout=s.timeout, encoding=FTP_ENCODING)
         ftp.log_fn = lambda m: self.log(m)
+        ftp.early_key = (s.host.lower(), s.port)
+        ftp.early_cmd = ftp.early_key not in _EARLY_REFUSED
         ftp.connect(s.host, s.port)
         try:
             if self.tls:
@@ -1160,6 +1241,16 @@ class FtpRemote(Remote):
     def set_mtime(self, path, mtime):
         ts = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime('%Y%m%d%H%M%S')
         self._op('MFMT', path, lambda p: self.ftp.voidcmd(f'MFMT {ts} {p}'))
+
+    def set_mtime_later(self, path, mtime, on_error: Callable[[BaseException], None]) -> bool:
+        """Send MFMT without waiting for the answer (see _FtpLog.send_later): saves a round trip
+        per uploaded file. Returns False when it must be done the normal way (servers that
+        need CWD + bare names). A refusal comes to on_error with the next command."""
+        if self._prefer_rel:
+            return False
+        ts = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime('%Y%m%d%H%M%S')
+        self.ftp.send_later(f'MFMT {ts} {norm_remote(path)}', lambda cmd, e: on_error(e))
+        return True
 
     def chmod(self, path, mode):
         self._op('SITE CHMOD', path, lambda p: self.ftp.voidcmd(f'SITE CHMOD {mode & 0o7777:o} {p}'))
@@ -2804,21 +2895,27 @@ class Uploader(_Engine):
         is already confirmed by the server's '226 transfer complete' and the byte count, so there
         is no extra SIZE round trip; SFTP gets a size check, which is one cheap packet.)"""
         r = conn.remote
+
+        def date_failed(e: BaseException, rel=t.rel):
+            if _mtime_unsupported(e):
+                if not getattr(r, 'mtime_unsupported', False):
+                    self.rep.log(f'The server cannot set file dates ({e}); sync will compare sizes and '
+                                 f'upload times instead.')
+                r.preserves_mtime = False
+                r.mtime_unsupported = True
+            else:
+                # a one-off (dropped link, a locked file): this file keeps the upload time,
+                # the next ones still get their dates
+                self.rep.log(f'Could not set the date of {rel}: {e}')
         if getattr(r, 'preserves_mtime', True) and not getattr(r, 'mtime_unsupported', False):
+            later = getattr(r, 'set_mtime_later', None)
             try:
-                r.set_mtime(t.remote, t.mtime)
+                if later is None or not later(t.remote, t.mtime, date_failed):
+                    r.set_mtime(t.remote, t.mtime)
             except CancelledError:
                 raise
             except Exception as e:
-                if _mtime_unsupported(e):
-                    r.preserves_mtime = False
-                    r.mtime_unsupported = True
-                    self.rep.log(f'The server cannot set file dates ({e}); sync will compare sizes and '
-                                 f'upload times instead.')
-                else:
-                    # a one-off (dropped link, a locked file): this file keeps the upload time,
-                    # the next ones still get their dates
-                    self.rep.log(f'Could not set the date of {t.rel}: {e}')
+                date_failed(e)
         mt = None
         if not hasattr(r, 'file_size'):
             st = r.stat(t.remote)

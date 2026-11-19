@@ -205,6 +205,8 @@ check('listing: a refused LIST (5xx) is empty', up._listing(C(FlakyRemote(ftplib
 
 # ------------------------------------------------------------- 6. one failed MFMT
 class MfmtOnce(core.FtpRemote):
+    """The date of one file can't be set (a one-off "451 busy" reply to the pipelined MFMT, or a
+    dropped link on the classic path); the next files must still get theirs."""
     failed = []
 
     def set_mtime(self, path, mtime):
@@ -212,6 +214,13 @@ class MfmtOnce(core.FtpRemote):
             MfmtOnce.failed.append(path)
             raise ConnectionResetError('link dropped')
         super().set_mtime(path, mtime)
+
+    def set_mtime_later(self, path, mtime, on_error):
+        if not MfmtOnce.failed:
+            MfmtOnce.failed.append(path)
+            on_error(ftplib.error_temp('451 File busy.'))
+            return True
+        return super().set_mtime_later(path, mtime, on_error)
 
 
 pc6 = os.path.join(D, 'pc6', 'Dates')
@@ -774,6 +783,62 @@ try:
     check('import: a file that is not a sites file is refused clearly', False)
 except ValueError as e:
     check('import: a file that is not a sites file is refused clearly', 'sites file' in str(e), str(e))
+
+# ------------------------------------------------------------- 16. faster small files: pipelining
+pc16 = os.path.join(D, 'pc16', 'Fast')
+for i in range(12):
+    put(os.path.join(pc16, f'f{i}.xml'), b'x' * (100 + i), 1_600_000_000 + i)
+res = core.Uploader(lambda: core.make_remote(S), Logs(), workers=3).run([pc16], '/')
+dated = all(int(os.path.getmtime(srv_path('Fast', f'f{i}.xml'))) == 1_600_000_000 + i for i in range(12))
+check('pipelined dates: every file uploaded and keeps its date', not res.failed and dated, res.summary())
+
+# a server that wants the data connection BEFORE the command (answers 425 otherwise)
+strict_auth = DummyAuthorizer()
+strict_auth.add_user('u', 'p', ROOT, perm='elradfmwMT')
+
+
+class StrictOrder(FTPHandler):
+    refused = []
+
+    def ftp_STOR(self, file, mode='w'):
+        if self.data_channel is None:
+            StrictOrder.refused.append(file)
+            self._shutdown_connecting_dtp()
+            self.respond('425 Open the data connection first.')
+            return
+        return super().ftp_STOR(file, mode)
+
+
+strict = ThreadedFTPServer(('127.0.0.1', 0), type('HS', (StrictOrder,), {
+    'authorizer': strict_auth, 'passive_ports': range(32900, 33000)}))
+threading.Thread(target=strict.serve_forever, daemon=True).start()
+SS = core.ConnectionSettings('FTP', '127.0.0.1', strict.socket.getsockname()[1], 'u', 'p')
+shutil.rmtree(srv_path('Fast'), ignore_errors=True)
+rep16 = Logs()
+res = core.Uploader(lambda: core.make_remote(SS), rep16, workers=3, retry_delay=0.1).run([pc16], '/')
+check('a server that wants the old order: MadDrop switches back and every file arrives',
+      not res.failed and len(os.listdir(srv_path('Fast'))) == 12, (res.summary(), len(StrictOrder.refused)))
+check('... and remembers it for every connection to that server (no repeated refusals)',
+      0 < len(StrictOrder.refused) <= 3 and ('127.0.0.1', SS.port) in core._EARLY_REFUSED, len(StrictOrder.refused))
+strict.close_all()
+
+
+class NoMfmt(FTPHandler):
+    def ftp_MFMT(self, path, timeval=''):
+        self.respond('502 MFMT not here.')
+
+
+nom = ThreadedFTPServer(('127.0.0.1', 0), type('HM', (NoMfmt,), {
+    'authorizer': strict_auth, 'passive_ports': range(33000, 33100)}))
+threading.Thread(target=nom.serve_forever, daemon=True).start()
+SM = core.ConnectionSettings('FTP', '127.0.0.1', nom.socket.getsockname()[1], 'u', 'p')
+shutil.rmtree(srv_path('Fast'), ignore_errors=True)
+rep16 = Logs()
+res = core.Uploader(lambda: core.make_remote(SM), rep16, workers=1).run([pc16], '/')
+said = [l for l in rep16.lines if 'cannot set file dates' in l]
+check('pipelined date refused (502): files still arrive, dates switched off once, said once',
+      not res.failed and len(os.listdir(srv_path('Fast'))) == 12 and len(said) == 1, (res.summary(), len(said)))
+nom.close_all()
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
