@@ -1400,6 +1400,7 @@ class App(*_BASES):
     def select_session(self, sess: 'Session'):
         if sess is self.cur and sess.remote.winfo_manager():
             return
+        self._flush_theme()       # the tab about to show may still have widgets in the old colours
         old = self.cur
         if old is not None and old is not sess:
             old.remote.grid_remove()
@@ -1480,18 +1481,82 @@ class App(*_BASES):
             m.grab_release()
 
     # -- settings ----------------------------------------------------------------------------
+    THEME_BATCH = 40      # hidden widgets recoloured per idle moment after a light/dark switch
+
+    def _switch_ctk_mode(self, mode: str):
+        """ctk.set_appearance_mode, visible widgets first. CustomTkinter redraws every widget of
+        every tab in one go, which grows with each open tab; here the widgets on screen are done at
+        once (the switch looks instant) and the hidden ones (other tabs, panels not shown) follow
+        in small batches while the window is idle. Showing a tab finishes them first."""
+        self._flush_theme()
+        try:
+            from customtkinter.windows.widgets.appearance_mode.appearance_mode_tracker import \
+                AppearanceModeTracker as T
+            callbacks = list(T.callback_list)
+        except Exception:
+            ctk.set_appearance_mode(mode)
+            return
+        T.appearance_mode_set_by = 'user'
+        T.appearance_mode = 1 if mode == 'dark' else 0
+        name = 'Dark' if mode == 'dark' else 'Light'
+        later = []
+        for cb in callbacks:
+            w = getattr(cb, '__self__', None)
+            try:
+                shown = w is None or not hasattr(w, 'winfo_viewable') or bool(w.winfo_viewable())
+            except Exception:
+                shown = True
+            if shown:
+                try:
+                    cb(name)
+                except Exception:
+                    pass
+            else:
+                later.append(cb)
+        self._theme_later = (name, later)
+        if later:
+            self._theme_job = self.after(1, self._theme_step)
+
+    def _theme_step(self):
+        self._theme_job = None
+        name, later = getattr(self, '_theme_later', ('', []))
+        batch, rest = later[:self.THEME_BATCH], later[self.THEME_BATCH:]
+        for cb in batch:
+            try:
+                cb(name)
+            except Exception:
+                pass
+        self._theme_later = (name, rest)
+        if rest:
+            self._theme_job = self.after(1, self._theme_step)
+
+    def _flush_theme(self):
+        """Recolour whatever a light/dark switch left for later - now."""
+        job = getattr(self, '_theme_job', None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._theme_job = None
+        name, later = getattr(self, '_theme_later', ('', []))
+        self._theme_later = (name, [])
+        for cb in later:
+            try:
+                cb(name)
+            except Exception:
+                pass
+
     def set_appearance(self, mode: str):
         self.mode = mode
         self.settings['appearance'] = mode
-        ctk.set_appearance_mode(mode)
+        self._switch_ctk_mode(mode)
         apply_tree_style(self, mode)
         self.theme_btn.configure(image=self.icons.glyph('sun' if mode == 'dark' else 'moon', 19))
         self._save_settings()
-        self.local_refresh()
-        for t in self.sessions:
-            if t.connected:
-                with self.using(t):
-                    self._show_remote(t.remote_path, list(t.remote_entries.values()))
+        # The file lists need no reload: their colours are ttk styles and tags, which
+        # apply_tree_style has just updated in place, and the icons are the same in both modes.
+        # (Reloading read the PC folder from disk again and rebuilt every row of every tab.)
         self._paint_tabs()
         for pw in (self.vsplit, self.hsplit):
             pw.configure(bg=self._mode_color(th.BG))
