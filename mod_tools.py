@@ -592,9 +592,10 @@ def recycle(paths: List[str]):
         _fields_ = [('hwnd', wintypes.HWND), ('wFunc', wintypes.UINT), ('pFrom', wintypes.LPCWSTR),
                     ('pTo', wintypes.LPCWSTR), ('fFlags', ctypes.c_uint16), ('fAnyOperationsAborted', wintypes.BOOL),
                     ('hNameMappings', ctypes.c_void_p), ('lpszProgressTitle', wintypes.LPCWSTR)]
-    fo_delete, fof_allowundo, fof_noconfirmation, fof_silent, fof_noerrorui = 3, 0x40, 0x10, 0x4, 0x400
+    fo_delete, fof_allowundo, fof_noconfirmation, fof_noerrorui = 3, 0x40, 0x10, 0x400
+    # no FOF_SILENT: for a big folder Windows shows its own progress window (with Cancel)
     op = SHFILEOPSTRUCTW(None, fo_delete, '\0'.join(paths) + '\0', None,
-                         fof_allowundo | fof_noconfirmation | fof_silent | fof_noerrorui, False, None, None)
+                         fof_allowundo | fof_noconfirmation | fof_noerrorui, False, None, None)
     rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if rc or op.fAnyOperationsAborted:
         raise OSError(f'Windows could not move it to the Recycle Bin (code {rc}). Is a file still open somewhere?')

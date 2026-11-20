@@ -78,7 +78,7 @@ def elide(text: str, n: int = 52) -> str:
 
 class _Batch:
     """Everything the workers reported since the window last looked."""
-    __slots__ = ('logs', 'events', 'progress', 'overall', 'scan', 'scan_done', 'conns')
+    __slots__ = ('logs', 'events', 'progress', 'overall', 'scan', 'scan_done', 'conns', 'delete')
 
     def __init__(self):
         self.logs = []
@@ -88,6 +88,7 @@ class _Batch:
         self.scan = None
         self.scan_done = None
         self.conns = None
+        self.delete = None
 
 
 class UiReporter(core.Reporter):
@@ -141,6 +142,9 @@ class UiReporter(core.Reporter):
 
     def connections(self, active, wanted):
         self._add(lambda b: setattr(b, 'conns', (active, wanted)))
+
+    def delete_progress(self, done, total, scanning):
+        self._add(lambda b: setattr(b, 'delete', (done, total, scanning)))
 
 
 class TransferPanel(ctk.CTkFrame):
@@ -475,6 +479,20 @@ class TransferPanel(ctk.CTkFrame):
                 self.file_progress(name, done, total)
         if b.overall is not None:
             self.overall(*b.overall)
+        if b.delete is not None:
+            self.delete_progress(*b.delete)
+
+    def delete_progress(self, done: int, total: int, scanning: bool):
+        if not self.active:
+            return
+        self.over_bar.set(done / total if total else 0)
+        more = '+' if scanning else ''
+        txt = f'Deleting …  {done:,} of {total:,}{more} files'
+        if scanning:
+            txt += '  ·  still finding files'
+        if self.conns[0] > 1:
+            txt += f'  ·  {self.conns[0]} connections'
+        self.stats.configure(text=txt, text_color=th.TEXT)
 
     def begin(self, title: str):
         self.active = True
@@ -1591,6 +1609,8 @@ class App(*_BASES):
         self.bind('<F5>', lambda e: self._refresh_active())
         self.bind('<BackSpace>', guard(lambda: self._up_active()))
         self.bind('<Delete>', guard(self._delete_key))
+        self.bind('<Control-a>', guard(lambda: self._active().select_all()))
+        self.bind('<Control-A>', guard(lambda: self._active().select_all()))
         self.bind('<F2>', guard(self.rename_selected))
         self.bind('<Control-u>', lambda e: self.upload_selected())
         self.bind('<Control-d>', lambda e: self.download_selected())
@@ -2263,18 +2283,36 @@ class App(*_BASES):
                           details=names[:30], icon='danger')
         if not ans:
             return
-        paths = [(core.rjoin(self.remote_path, e.name), e.is_dir) for e in sel]
-        self.cancel_event.clear()
+        self.start_delete([(core.rjoin(self.remote_path, e.name), e.is_dir) for e in sel], self.remote_path)
 
-        def fn(r):
-            n = 0
-            for p, is_dir in paths:
-                n += core.delete_tree(r, p, self.cancel_event, lambda m: self.post(lambda m=m: self.transfers.log(m)),
-                                      is_dir)
-            return (r.listdir(self.remote_path), n)
-        self._browser_op(fn, lambda res: (self.toast('Deleted', f'{res[1]} item(s) removed from the server', 'success'),
-                                          self.transfers.log(f'Deleted {res[1]} item(s).'),
-                                          self._show_remote(self.remote_path, res[0])), what='Delete')
+    def start_delete(self, items: List[Tuple[str, bool]], where: str):
+        """Delete on the server as a job in the Transfers panel: progress bar, Cancel, several
+        connections at once (like uploads), and browsing stays free while it runs."""
+        if self._queue_job(f'Delete of {len(items)} item(s) in {where}', lambda: self.start_delete(items, where)):
+            return
+        if not self._begin_job(f'Deleting from {where}'):
+            return
+        s = self.conn
+        rep = UiReporter(self)
+        cancel = self.cancel_event
+        w = int(self.v_workers.get())
+        self.transfers.log(f'Deleting {len(items)} item(s) from {where} with up to {w} connection(s) …')
+
+        def work():
+            try:
+                res = core.delete_many(lambda: core.make_remote(s), items, rep, cancel, workers=w,
+                                       host_desc=(s.host, s.port, s.protocol))
+            except Exception as e:
+                msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                self.post(lambda: self._end_job('Delete failed: ' + msg, False, 'Delete failed', msg))
+                return
+            ok = not res.failed and not res.cancelled
+            if res.failed:
+                self.post(lambda: self.transfers.show_failures(res.failed))
+            self.post(lambda: self._end_job(res.summary(), ok, 'Deleted' if ok else 'Delete finished with problems',
+                                            res.summary() + (f' - first: {res.failed[0][0]}: {res.failed[0][1]}'
+                                                             if res.failed else '')))
+        self.spawn(work).start()
 
     # -- jobs --------------------------------------------------------------------------------
     def on_sync_toggle(self):
@@ -3452,11 +3490,31 @@ class App(*_BASES):
                           details=names[:30], icon='danger')
         if not ans:
             return
-        try:
-            mt.recycle(paths)
-        except OSError as e:
-            self.toast('Could not delete', str(e), 'error')
-        self.local_refresh()
+        if getattr(self, '_local_deleting', False):
+            self.toast('Still deleting', 'The last delete on this PC is still running.', 'info')
+            return
+        # In the background: Windows moves a big folder to the Recycle Bin file by file, which
+        # froze the window until it was done. Windows shows its own progress window meanwhile.
+        self._local_deleting = True
+        self.transfers.log(f'Deleting {len(paths)} item(s) from this PC …')
+        sess = self.sess
+
+        def work():
+            err = None
+            try:
+                mt.recycle(paths)
+            except OSError as e:
+                err = e
+
+            def done():
+                self._local_deleting = False
+                if err is not None:
+                    self.toast('Could not delete', str(err), 'error')
+                else:
+                    self.transfers.log(f'Deleted {len(paths)} item(s) from this PC.')
+                self.local_refresh()
+            self.post(done, sess)
+        threading.Thread(target=work, daemon=True, name='maddrop-local-delete').start()
 
     # -- permissions -------------------------------------------------------------------------
     def permissions_dialog(self, ents):

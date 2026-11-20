@@ -35,6 +35,7 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
   as it grows. Errors and warnings are coloured, and you can filter the lines.
 - **Scheduled backups** of a server folder to your PC, daily or every N hours, keeping the newest
   N copies. They can also run when MadDrop is closed, through the Windows Task Scheduler.
+- **Ctrl+A** selects everything in a folder (on either side); Delete then removes it.
 - **Filter box** on each pane. Type part of a name, or a pattern like `*.xml`.
 - **Tabs.** Connect to several servers at once and drag files from one server tab to another.
 - **Security.**

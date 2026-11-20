@@ -484,6 +484,14 @@ class Pane(ctk.CTkFrame):
     def selected(self) -> List[str]:
         return [i for i in self.tree.selection() if i != '..']
 
+    def select_all(self):
+        """Ctrl+A: everything shown in this folder (not the '..' row)."""
+        rows = [i for i in self.tree.get_children() if i != '..']
+        self.tree.selection_set(rows)
+        if rows:
+            self.tree.focus(rows[0])
+        self.tree.focus_set()
+
     def _dbl(self, event=None):
         sel = self.tree.selection()
         if event is not None and getattr(event, 'type', None) is not None and str(event.type) in ('4', 'ButtonPress'):

@@ -75,6 +75,14 @@ widget (shown or hidden) in the old colours, and must be quick:
 xvfb-run python tests/gui_theme.py
 ```
 
+`gui_delete.py` checks Ctrl+A (both panes, and that a text box keeps its own Ctrl+A), that
+deleting on the PC never freezes the window, and that deleting on the server runs as a job with
+progress (it starts its own FTP server):
+
+```
+xvfb-run python tests/gui_delete.py
+```
+
 `gui_stress.py` starts its own FTP server and uploads 11,000 tiny files through the real window
 (`--skip` runs it again in Sync mode so every file is skipped). It fails if the window ever goes
 more than 0.5 s without handling events:

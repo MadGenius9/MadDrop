@@ -1788,6 +1788,7 @@ class Reporter:
     def scan_progress(self, folders: int, files: int, current: str, skipped: int): pass
     def scan_done(self, folders: int, files: int, skipped: int): pass
     def connections(self, active: int, wanted: int): pass
+    def delete_progress(self, done: int, total: int, scanning: bool): pass
 
 
 @dataclass
@@ -3062,6 +3063,237 @@ def delete_tree(remote: Remote, path: str, cancel: Optional[threading.Event] = N
     remote.rmdir(path)
     log(f'DELETED folder {path}')
     return count + 1
+
+
+@dataclass
+class DeleteResult:
+    deleted: int = 0
+    failed: List[Tuple[str, str]] = field(default_factory=list)
+    cancelled: bool = False
+
+    def summary(self) -> str:
+        s = f'{self.deleted} item(s) deleted'
+        if self.failed:
+            s += f', {len(self.failed)} could not be deleted'
+        if self.cancelled:
+            s += ' (cancelled)'
+        return s
+
+
+def delete_many(make_remote: Callable[[], Remote], items: List[Tuple[str, bool]],
+                reporter: Optional[Reporter] = None, cancel: Optional[threading.Event] = None,
+                workers: int = DEFAULT_WORKERS, retries: int = 3,
+                host_desc: Tuple[str, int, str] = ('', 0, '')) -> DeleteResult:
+    """Delete server files and folders (with everything inside) on several connections at once.
+
+    items: (path, is_dir). Folders are listed (on any free connection, as they are found), every
+    file is deleted on whichever connection is free, and the emptied folders are removed last,
+    deepest first, a whole level at a time. A refused extra login just means fewer connections;
+    a dropped connection is reopened and the step retried."""
+    rep = reporter or Reporter()
+    cancel = cancel or threading.Event()
+    res = DeleteResult()
+    cv = threading.Condition()
+    q = collections.deque()
+    dirs = []
+    n_workers = max(1, min(MAX_WORKERS, int(workers)))
+    # 'connecting': workers still logging in - the others wait for them before deciding the queue
+    # is finished (a slow first login must not leave the work undone)
+    state = {'found': 0, 'done': 0, 'holding': 0, 'listing': 0, 'fatal': None, 'connecting': n_workers}
+    t_report = [0.0]
+    for path, is_dir in items:
+        path = norm_remote(path)
+        if is_dir:
+            q.append(('list', path))
+            dirs.append(path)
+            state['listing'] += 1
+        else:
+            q.append(('del', path))
+            state['found'] += 1
+
+    def report(force=False):
+        now = time.time()
+        if force or now - t_report[0] > 0.1:
+            t_report[0] = now
+            rep.delete_progress(state['done'], state['found'], state['listing'] > 0)
+
+    def fe(e):
+        return friendly_error(e, *host_desc)
+
+    def attempt(r, fn):
+        tries = 0
+        while True:
+            try:
+                if not r.connected:
+                    r.connect()
+                return fn()
+            except CancelledError:
+                raise
+            except Exception as e:
+                if cancel.is_set():
+                    raise CancelledError()
+                if not is_retryable(e, True) or tries >= retries:
+                    raise
+                tries += 1
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                time.sleep(min(5.0, 0.5 * 2 ** tries))
+
+    def take():
+        with cv:
+            while True:
+                if cancel.is_set() or state['fatal'] is not None:
+                    return None
+                if q:
+                    state['holding'] += 1
+                    return q.popleft()
+                if state['holding'] == 0 and state['connecting'] == 0:
+                    return None
+                cv.wait(0.1)
+
+    def worker(idx, r, out):
+        try:
+            try:
+                # log in: the first connection retries a dropped login; an extra one that the
+                # server refuses just drops out (fewer connections)
+                if idx == 0:
+                    attempt(r, lambda: None)
+                else:
+                    r.connect()
+            except CancelledError:
+                return
+            except Exception as e:
+                with cv:
+                    state['login_error'] = e
+                    if is_fatal_connect_error(e):   # wrong password, unknown host ...
+                        state['fatal'] = state['fatal'] or e
+                return
+            else:
+                with cv:
+                    out.append(r)
+                    live = len(out)
+                rep.connections(live, n_workers)
+            finally:
+                with cv:
+                    state['connecting'] -= 1
+                    cv.notify_all()
+            while True:
+                task = take()
+                if task is None:
+                    return
+                kind, path = task
+                try:
+                    if kind == 'list':
+                        entries = attempt(r, lambda: r.listdir(path))
+                        with cv:
+                            for e in entries:
+                                child = rjoin(path, e.name)
+                                if e.is_dir:
+                                    dirs.append(child)
+                                    q.append(('list', child))
+                                    state['listing'] += 1
+                                else:
+                                    q.append(('del', child))
+                                    state['found'] += 1
+                            state['listing'] -= 1
+                    else:
+                        attempt(r, lambda: r.remove(path))
+                        rep.log(f'DELETED {path}')
+                        with cv:
+                            state['done'] += 1
+                            res.deleted += 1
+                except CancelledError:
+                    return
+                except Exception as e:
+                    if is_fatal_connect_error(e):
+                        with cv:
+                            state['fatal'] = state['fatal'] or e
+                        return
+                    msg = fe(e)
+                    rep.log(f'Could not delete {path}: {msg}')
+                    with cv:
+                        res.failed.append((path, msg))
+                        if kind == 'list':
+                            state['listing'] -= 1
+                            # a folder that could not be listed cannot be emptied: keep it
+                            dirs[:] = [d for d in dirs if d != path and not d.startswith(path + '/')]
+                        else:
+                            state['done'] += 1
+                finally:
+                    with cv:
+                        state['holding'] -= 1
+                        cv.notify_all()
+                    report()
+        except Exception as e:
+            with cv:
+                state['fatal'] = state['fatal'] or e
+                cv.notify_all()
+
+    remotes = []
+    threads = []
+    for i in range(n_workers):
+        th_ = threading.Thread(target=worker, args=(i, make_remote(), remotes), daemon=True,
+                               name=f'maddrop-del{i}')
+        th_.start()
+        threads.append(th_)
+    try:
+        for th_ in threads:
+            while th_.is_alive():
+                th_.join(0.1)
+                if cancel.is_set():
+                    for r in list(remotes):
+                        r.kill()
+        if state['fatal'] is not None and not cancel.is_set():
+            raise state['fatal']
+        if not remotes and not cancel.is_set():
+            raise state.get('login_error') or ConnectionError('Could not connect to the server.')
+        if cancel.is_set():
+            res.cancelled = True
+            return res
+        # the folders, now empty: deepest first, each level spread over the connections
+        failed_paths = {p for p, _ in res.failed}
+        pool = [r for r in remotes if r.connected] or remotes[:1]
+        levels = collections.defaultdict(list)
+        for d in dirs:
+            if not any(f == d or f.startswith(d + '/') for f in failed_paths):
+                levels[d.count('/')].append(d)
+        for depth in sorted(levels, reverse=True):
+            todo = collections.deque(levels[depth])
+            lk = threading.Lock()
+
+            def rmd_worker(r):
+                while not cancel.is_set():
+                    with lk:
+                        if not todo:
+                            return
+                        d = todo.popleft()
+                    try:
+                        attempt(r, lambda: r.rmdir(d))
+                        rep.log(f'DELETED folder {d}')
+                        with lk:
+                            res.deleted += 1
+                    except CancelledError:
+                        return
+                    except Exception as e:
+                        with lk:
+                            res.failed.append((d + '/', fe(e)))
+            ts = [threading.Thread(target=rmd_worker, args=(r,), daemon=True) for r in pool]
+            for t_ in ts:
+                t_.start()
+            for t_ in ts:
+                t_.join()
+        if cancel.is_set():
+            res.cancelled = True
+        report(force=True)
+        return res
+    finally:
+        for r in remotes:
+            try:
+                r.close()
+            except Exception:
+                pass
 
 
 # -------------------------------------------------------------------------------- download

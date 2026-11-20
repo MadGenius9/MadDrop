@@ -820,7 +820,7 @@ check('a server that wants the old order: MadDrop switches back and every file a
       not res.failed and len(os.listdir(srv_path('Fast'))) == 12, (res.summary(), len(StrictOrder.refused)))
 check('... and remembers it for every connection to that server (no repeated refusals)',
       0 < len(StrictOrder.refused) <= 3 and ('127.0.0.1', SS.port) in core._EARLY_REFUSED, len(StrictOrder.refused))
-strict.close_all()
+# (not close_all(): pyftpdlib servers share one IOLoop - it would stop the main test server too)
 
 
 class NoMfmt(FTPHandler):
@@ -838,7 +838,80 @@ res = core.Uploader(lambda: core.make_remote(SM), rep16, workers=1).run([pc16], 
 said = [l for l in rep16.lines if 'cannot set file dates' in l]
 check('pipelined date refused (502): files still arrive, dates switched off once, said once',
       not res.failed and len(os.listdir(srv_path('Fast'))) == 12 and len(said) == 1, (res.summary(), len(said)))
-nom.close_all()
+# (not close_all(): pyftpdlib servers share one IOLoop - it would stop the main test server too)
+
+# ------------------------------------------------------------- 17. delete on several connections
+def make_tree(top, n=120):
+    for i in range(n):
+        put(srv_path(top, f'sub{i % 4}', f'deep{i % 3}', f'x{i}.xml'), b'x')
+    put(srv_path(top, 'top.xml'), b't')
+
+
+class DelRep(core.Reporter):
+    def __init__(self):
+        self.prog, self.conns = [], []
+
+    def delete_progress(self, done, total, scanning):
+        self.prog.append((done, total, scanning))
+
+    def connections(self, a, w):
+        self.conns.append(a)
+
+
+make_tree('Del')
+put(srv_path('Keep.xml'), b'k')
+dr = DelRep()
+res = core.delete_many(lambda: core.make_remote(S), [('/Del', True)], dr, workers=4)
+check('delete: a folder with nested folders is removed completely on several connections',
+      not os.path.exists(srv_path('Del')) and os.path.exists(srv_path('Keep.xml')) and not res.failed
+      and res.deleted == 121 + 1 + 4 + 12 and max(dr.conns) == 4, (res.summary(), max(dr.conns or [0])))
+check('delete: progress reaches all files', dr.prog and dr.prog[-1][:2] == (121, 121) and not dr.prog[-1][2],
+      dr.prog[-1:])
+
+# a server that allows only 2 logins at once
+seen = []
+
+
+def two_logins():
+    seen.append(1)
+    return core.make_remote(S) if len(seen) <= 2 else SlowRefused(S)
+
+
+make_tree('Del2', 40)
+res = core.delete_many(two_logins, [('/Del2', True), ('/Keep.xml', False)], DelRep(), workers=5)
+check('delete: refused extra logins just mean fewer connections',
+      not os.path.exists(srv_path('Del2')) and not os.path.exists(srv_path('Keep.xml')) and not res.failed,
+      res.summary())
+
+
+class DenyOne(core.FtpRemote):
+    def remove(self, path):
+        if path.endswith('x7.xml'):
+            raise ftplib.error_perm('550 Permission denied.')
+        return super().remove(path)
+
+
+make_tree('Del3', 40)
+res = core.delete_many(lambda: DenyOne(S), [('/Del3', True)], DelRep(), workers=3)
+left = [str(p.relative_to(srv_path('Del3'))) for p in Path(srv_path('Del3')).rglob('*')] \
+    if os.path.exists(srv_path('Del3')) else []
+check('delete: a file that cannot be deleted is reported; its folders stay, everything else goes',
+      [f for f, _ in res.failed] == ['/Del3/sub3/deep1/x7.xml'] and sorted(left) ==
+      ['sub3', 'sub3/deep1', 'sub3/deep1/x7.xml'], (res.failed, sorted(left)))
+
+make_tree('Del4', 200)
+cancel17 = threading.Event()
+
+
+class CancelSoon(DelRep):
+    def delete_progress(self, done, total, scanning):
+        if done >= 30:
+            cancel17.set()
+
+
+res = core.delete_many(lambda: core.make_remote(S), [('/Del4', True)], CancelSoon(), cancel17, workers=3)
+remaining = sum(1 for _ in Path(srv_path('Del4')).rglob('*.xml'))
+check('delete: Cancel stops it part-way, and says so', res.cancelled and 0 < remaining < 201, (res.summary(), remaining))
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
