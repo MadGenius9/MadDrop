@@ -83,6 +83,43 @@ app.update_idletasks()
 left = wrong(str(other.remote))
 check('a tab shown right after a switch is already fully recoloured', not left, f'{len(left)} wrong')
 check(f'each switch under {MAX_MS} ms', max(times) < MAX_MS, ', '.join(f'{t:.0f} ms' for t in times))
+# The icon. On Windows CustomTkinter puts its own blue icon on every window ~200 ms after it opens,
+# unless the program already set one with iconbitmap. Run from the source files there used to be
+# no .ico to set, so the blue icon won. Simulated here: the icon code believes it is on Windows,
+# and CustomTkinter's 200 ms routine is run by hand.
+import types                                     # noqa: E402
+import moddrop_theme as th                       # noqa: E402
+from moddrop_widgets import Dialog               # noqa: E402
+
+real_sys = th.sys
+th.sys = types.SimpleNamespace(platform='win32')
+set_icons = []
+for cls in (type(app), Dialog):
+    orig = cls.iconbitmap
+
+    def spy(self, bitmap=None, default=None, _orig=orig):
+        set_icons.append(os.path.basename(str(default or bitmap)))
+        try:
+            return _orig(self, bitmap, default)
+        except Exception:
+            return None                          # an .ico cannot be shown on Linux - fine here
+    cls.iconbitmap = spy
+try:
+    app._iconbitmap_method_called = False        # as if the main window had just opened
+    th.apply_icon(app)
+    dlg = Dialog(app, 'Test', 300)               # a dialog sets its icon while it opens
+    for w in (app, dlg):
+        w._windows_set_titlebar_icon()           # what CustomTkinter runs ~200 ms after opening
+    pump(1.0)
+finally:
+    th.sys = real_sys
+check('the MadDrop icon is set, never CustomTkinter\'s blue one (main window and dialogs)',
+      set_icons and all(n.startswith('maddrop') for n in set_icons), sorted(set(set_icons)))
+try:
+    dlg.destroy()
+except Exception:
+    pass
+
 app.destroy()
 print(f'{sum(results)}/{len(results)} passed')
 sys.exit(0 if all(results) else 1)

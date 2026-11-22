@@ -174,9 +174,49 @@ def resource_path(name: str) -> str:
     return os.path.join(base, name)
 
 
+_ICO_PATH = None
+
+
+def icon_file() -> str:
+    """Path of maddrop.ico. The built app has it bundled; run from the source files there is none,
+    so it is drawn once into the temp folder. Without an .ico, CustomTkinter puts its own blue
+    icon on the window (and the taskbar) about 200 ms after it opens."""
+    global _ICO_PATH
+    if _ICO_PATH and os.path.exists(_ICO_PATH):
+        return _ICO_PATH
+    ico = resource_path('maddrop.ico')
+    if not os.path.exists(ico):
+        import tempfile
+        # drawn once (it takes a few hundred ms) and reused; the name changes with this file, so a
+        # new version with a different logo draws it again
+        try:
+            stamp = int(os.path.getmtime(os.path.abspath(__file__)))
+        except OSError:
+            stamp = 0
+        ico = os.path.join(tempfile.gettempdir(), f'maddrop_icon_{stamp}.ico')
+        if os.path.exists(ico) and os.path.getsize(ico) > 0:
+            _ICO_PATH = ico
+            return ico
+        tmp = f'{ico}.{os.getpid()}.tmp'
+        try:
+            write_ico(tmp)
+            os.replace(tmp, ico)        # atomic: two MadDrops starting together can't mix it up
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            if not os.path.exists(ico):
+                return ''
+    _ICO_PATH = ico
+    return ico
+
+
 def apply_icon(win) -> None:
-    """Give a Tk/CustomTkinter window the MadDrop icon (title bar + taskbar). CustomTkinter
-    swaps in its own blue icon ~200 ms after a window opens, so apply again after 250 ms."""
+    """Give a Tk/CustomTkinter window the MadDrop icon (title bar + taskbar). Setting the .ico
+    right away also tells CustomTkinter not to put its own blue icon on the window ~200 ms after
+    it opens (it only does that when iconbitmap was never called); the later re-applies are for
+    anything that still resets it."""
 
     def go():
         try:
@@ -184,8 +224,8 @@ def apply_icon(win) -> None:
                 return
         except Exception:
             return
-        ico = resource_path('maddrop.ico')
-        if sys.platform.startswith('win') and os.path.exists(ico):
+        ico = icon_file() if sys.platform.startswith('win') else ''
+        if ico:
             try:
                 win.iconbitmap(default=ico)
             except Exception:

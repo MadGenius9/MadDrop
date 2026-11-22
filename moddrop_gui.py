@@ -1570,6 +1570,8 @@ class App(*_BASES):
         self.settings['appearance'] = mode
         self._switch_ctk_mode(mode)
         apply_tree_style(self, mode)
+        # on Windows CustomTkinter hides and re-shows the window to recolour its title bar
+        th.apply_icon(self)
         self.theme_btn.configure(image=self.icons.glyph('sun' if mode == 'dark' else 'moon', 19))
         self._save_settings()
         # The file lists need no reload: their colours are ttk styles and tags, which
