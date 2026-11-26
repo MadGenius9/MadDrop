@@ -83,6 +83,16 @@ progress (it starts its own FTP server):
 xvfb-run python tests/gui_delete.py
 ```
 
+`gui_edit.py` checks Edit in place with the "Open with" pop-up: it asks which program to use,
+"Always use this" remembers it per file type, Open with… always asks, Settings can forget the
+choices, and a program that will not start gives a plain error (it starts its own FTP server):
+
+```
+xvfb-run python tests/gui_edit.py
+```
+
+`gui_smoke.py` needs `serverconfig.xml` (any text) in the SFTP user's home folder for its edit check.
+
 `gui_stress.py` starts its own FTP server and uploads 11,000 tiny files through the real window
 (`--skip` runs it again in Sync mode so every file is skipped). It fails if the window ever goes
 more than 0.5 s without handling events:

@@ -148,6 +148,58 @@ def choose(app, title: str, message: str, buttons: Sequence[Tuple[str, object, s
     return d.run()
 
 
+def open_with(app, filename: str, programs: Sequence[Tuple[str, str]], remember_ext: str = '',
+              current: str = '') -> Optional[Tuple[str, bool]]:
+    """"Which program should open this file?" Returns (command, remember) or None if closed.
+    programs: (label, command) as from mod_tools.installed_programs(); 'Other program…' lets the
+    user pick any .exe. remember_ext ('.xml'): show "Always use this for .xml files"."""
+    d = Dialog(app, 'Open with', 460)
+    body = ctk.CTkFrame(d, fg_color='transparent')
+    body.pack(fill='both', expand=True, padx=22, pady=(20, 4))
+    ctk.CTkLabel(body, text='Open with', font=app.f_title, text_color=th.TEXT, anchor='w').pack(fill='x')
+    ctk.CTkLabel(body, text=f'Which program should open {filename}? Every time you save in it, the file is '
+                            f'uploaded back to the server.', font=app.f_base, text_color=th.MUTED,
+                 justify='left', anchor='w', wraplength=410).pack(fill='x', pady=(8, 10))
+    v_remember = tk.BooleanVar(value=False)
+    d.buttons = []
+
+    def pick(cmd):
+        d.result = (cmd, bool(v_remember.get()))
+        d.destroy()
+
+    def other():
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=d, title='Choose a program',
+                                          filetypes=[('Programs', '*.exe'), ('All files', '*.*')])
+        if path:
+            pick(path)
+    for label, cmd in programs:
+        accent = cmd == current
+        b = ctk.CTkButton(body, text=label + ('   (last used)' if accent else ''), height=38, corner_radius=10,
+                          anchor='w', font=app.f_bold if accent else app.f_base,
+                          fg_color=th.ACCENT if accent else th.PANEL3,
+                          hover_color=th.ACCENT_HOVER if accent else th.BORDER,
+                          text_color=th.ACCENT_TEXT if accent else th.TEXT, command=lambda c=cmd: pick(c))
+        b.pack(fill='x', pady=3)
+        d.buttons.append((label, b))
+    b = ctk.CTkButton(body, text='Other program…', height=38, corner_radius=10, anchor='w', font=app.f_base,
+                      fg_color='transparent', border_width=1, border_color=th.BORDER, hover_color=th.PANEL3,
+                      text_color=th.TEXT, command=other)
+    b.pack(fill='x', pady=(3, 0))
+    d.buttons.append(('Other program…', b))
+    if remember_ext:
+        ctk.CTkCheckBox(body, text=f'Always use this for {remember_ext} files (change it in Settings)',
+                        variable=v_remember, font=app.f_small, text_color=th.MUTED, checkbox_width=18,
+                        checkbox_height=18).pack(anchor='w', pady=(12, 0))
+    d.v_remember = v_remember
+    row = ctk.CTkFrame(d, fg_color='transparent')
+    row.pack(fill='x', padx=22, pady=(12, 18))
+    ctk.CTkButton(row, text='Cancel', height=34, corner_radius=10, font=app.f_bold, fg_color=th.PANEL3,
+                  hover_color=th.BORDER, text_color=th.TEXT, command=d._cancel).pack(side='right')
+    app._open_with_dlg = d
+    return d.run()
+
+
 def conflict_dialog(app, c) -> Tuple[str, bool]:
     """'This file already exists' dialog. Returns (action, apply_to_all) with action one of
     overwrite / skip / newer / rename / cancel. Closing the window = skip this one file."""

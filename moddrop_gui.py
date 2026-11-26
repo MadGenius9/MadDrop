@@ -30,7 +30,7 @@ import mad_backup
 import moddrop_theme as th
 from moddrop_dialogs import EditingDialog, PreviewWindow, SiteManagerDialog, SyncDialog, master_dialog
 from moddrop_widgets import (Icons, Pane, Segmented, Toasts, Tooltip, apply_tree_style, choose, prompt, Dialog,
-                             conflict_dialog)
+                             conflict_dialog, open_with)
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -55,10 +55,11 @@ CONFLICT_LABELS = {'Always ask': 'ask', 'Overwrite': 'overwrite', 'Skip': 'skip'
 CONFLICT_NAMES = {v: k for k, v in CONFLICT_LABELS.items()}
 DEFAULT_SETTINGS = {'appearance': 'dark', 'game_mods': False, 'reopen_last': False, 'workers': core.DEFAULT_WORKERS,
                     'skip_junk': True, 'conflict': 'ask', 'up_limit_kb': 0, 'down_limit_kb': 0,
-                    'check_updates': True, 'skip_version': '', 'editor': '', 'split_x': 0.5, 'split_y': 0,
+                    'check_updates': True, 'skip_version': '', 'editor': 'ask', 'split_x': 0.5, 'split_y': 0,
                     'safe_overwrite': False}
-EDITOR_CHOICES = {'Best text editor (Notepad++ / VS Code / Notepad)': '', 'Windows default program': 'windows',
-                  'Notepad': 'notepad.exe'}
+EDITOR_CHOICES = {'Ask every time (pick the program)': 'ask',
+                  'Best text editor (Notepad++ / VS Code / Notepad)': 'best',
+                  'Windows default program': 'windows', 'Notepad': 'notepad.exe'}
 
 
 def fmt_speed(bps: float) -> str:
@@ -866,9 +867,14 @@ class SettingsDialog(Dialog):
                                              text_color=th.TEXT, font=app.f_base, dynamic_resizing=False, width=410,
                                              command=self._editor_picked)
         self.editor_menu.pack(anchor='w')
-        ctk.CTkLabel(body, text='What opens a server file when you press Edit (Enter / double-click). Files with '
-                                'no Windows program fall back to Notepad.', font=app.f_small, text_color=th.MUTED,
-                     anchor='w', justify='left', wraplength=400).pack(fill='x', pady=(4, 0))
+        ctk.CTkLabel(body, text='What opens a server file when you press Edit (Enter / double-click). "Ask every '
+                                'time" shows a list of your programs (Notepad, Notepad++, VS Code …); tick "Always '
+                                'use this" there to stop being asked for that kind of file.', font=app.f_small,
+                     text_color=th.MUTED, anchor='w', justify='left', wraplength=400).pack(fill='x', pady=(4, 0))
+        self.forget_btn = ctk.CTkButton(body, text='', height=30, corner_radius=9, font=app.f_small,
+                                        fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                                        command=self._forget_programs)
+        self._paint_forget()
 
         section('UPDATES')
         upd = ctk.CTkFrame(body, fg_color='transparent')
@@ -946,6 +952,20 @@ class SettingsDialog(Dialog):
         else:
             self.app.settings['editor'] = EDITOR_CHOICES.get(label, self.app.settings.get('editor', ''))
         self.app._save_settings()
+
+    def _paint_forget(self):
+        by_ext = self.app.settings.get('editor_by_ext') or {}
+        if by_ext:
+            names = ', '.join(f'{e} → {mt.program_label(c)}' for e, c in sorted(by_ext.items())[:4])
+            self.forget_btn.configure(text=f'Ask again for every file type ({names}{" …" if len(by_ext) > 4 else ""})')
+            self.forget_btn.pack(anchor='w', pady=(8, 0))
+        else:
+            self.forget_btn.pack_forget()
+
+    def _forget_programs(self):
+        self.app.settings['editor_by_ext'] = {}
+        self.app._save_settings()
+        self._paint_forget()
 
     def _safe_toggled(self):
         self.app.settings['safe_overwrite'] = bool(self.v_safe.get())
@@ -1083,6 +1103,8 @@ class App(*_BASES):
         self._session_no = 0
         self.settings = dict(DEFAULT_SETTINGS)
         self.settings.update(self.store.data.get('settings', {}))
+        if not self.settings.get('editor'):
+            self.settings['editor'] = 'ask'     # the old default ('' = best editor) now asks
         self.store.data['settings'] = self.settings
         self.apply_limits()
         ctk.set_appearance_mode(self.settings['appearance'])
@@ -2736,7 +2758,57 @@ class App(*_BASES):
     # -- edit in place -----------------------------------------------------------------------
     def opener(self, path: str):
         """Open a downloaded server file for editing (see Settings > Edit in place)."""
-        mt.default_opener(path, self.settings.get('editor', ''))
+        mode = self.settings.get('editor') or 'ask'
+        mt.default_opener(path, '' if mode in ('ask', 'best') else mode)
+
+    # -- which program edits a file ------------------------------------------------------------
+    def choose_program(self, name: str, force_ask: bool = False) -> Optional[str]:
+        """The program to open `name` with: asked in a pop-up (Settings > Edit in place: "Ask
+        every time", the default), unless a program was remembered for this file type or a fixed
+        one is set. Returns a command for mt.launch, 'best' (old automatic choice), or None when
+        the pop-up was closed."""
+        ext = os.path.splitext(name)[1].lower()
+        mode = self.settings.get('editor') or 'ask'
+        by_ext = self.settings.setdefault('editor_by_ext', {})
+        if not force_ask:
+            if mode == 'ask':
+                cmd = by_ext.get(ext)
+                if cmd and mt.program_ok(cmd):
+                    return cmd
+            elif mode == 'best' or mt.program_ok(mode):
+                return mode
+        res = open_with(self, os.path.basename(name), mt.installed_programs(), remember_ext=ext,
+                        current=self.settings.get('last_editor', ''))
+        if not res:
+            return None
+        cmd, remember = res
+        self.settings['last_editor'] = cmd
+        if remember and ext:
+            by_ext[ext] = cmd
+        self._save_settings()
+        return cmd
+
+    def opener_for(self, cmd: str, name: str) -> Callable[[str], None]:
+        if cmd == 'best':
+            return lambda p: mt.default_opener(p, '')
+        ext = os.path.splitext(name)[1].lower()
+
+        def run(p):
+            try:
+                mt.launch(cmd, p)
+            except OSError:
+                # don't keep sending this file type to a program that won't start: ask next time
+                self.post(lambda: self._forget_program(ext, cmd), None)
+                raise
+        return run
+
+    def _forget_program(self, ext: str, cmd: str):
+        by_ext = self.settings.get('editor_by_ext', {})
+        if by_ext.get(ext) == cmd:
+            del by_ext[ext]
+        if self.settings.get('last_editor') == cmd:
+            self.settings['last_editor'] = ''
+        self._save_settings()
 
     def _make_edit_manager(self, sess: 'Session'):
         c = sess.conn
@@ -2752,7 +2824,7 @@ class App(*_BASES):
         sess.edit = mt.EditManager(lambda c=c: core.make_remote(c), opener=lambda path: self.opener(path),
                                    notify=notify, site=f'{c.host}:{c.port}:{c.username}')
 
-    def edit_selected(self, name: Optional[str] = None):
+    def edit_selected(self, name: Optional[str] = None, force_ask: bool = False):
         if not self._need_connection():
             return
         if name:
@@ -2762,8 +2834,12 @@ class App(*_BASES):
         if not names:
             self.toast('Edit in place', 'Select a file on the server first.', 'info')
             return
+        cmd = self.choose_program(names[0], force_ask)
+        if cmd is None:
+            return
+        opener = self.opener_for(cmd, names[0])
         for n in names:
-            self.edit_remote_path(core.rjoin(self.remote_path, n))
+            self.edit_remote_path(core.rjoin(self.remote_path, n), opener=opener)
 
     def edit_remote_path(self, path: str, sess: Optional['Session'] = None, opener=None):
         sess = sess or self.sess
@@ -2798,9 +2874,10 @@ class App(*_BASES):
         elif ev == 'error':
             if text and text.startswith('Could not open'):
                 self.toast(f'Could not open {name}', text, 'error')
+                sess.transfers.log(f'{text} ({es.remote})')
             else:
                 self.toast(f'Could not upload {name}', text or es.error, 'error')
-            sess.transfers.log(f'Edit upload FAILED for {es.remote}: {text or es.error}')
+                sess.transfers.log(f'Edit upload FAILED for {es.remote}: {text or es.error}')
         elif ev == 'closed':
             sess.transfers.log(f'Stopped watching {es.remote}')
         self._update_edit_indicator()
@@ -3364,8 +3441,8 @@ class App(*_BASES):
             m.add_separator()
             if one and os.path.isfile(one):
                 m.add_command(label='  Open', command=lambda: self._local_open_file(one, 'windows'))
-                m.add_command(label='  Edit', command=lambda: self._local_open_file(one, self.settings.get('editor', '')))
-                m.add_command(label='  Open with…', command=lambda: self._safe(mt.open_with_dialog, one))
+                m.add_command(label='  Edit', command=lambda: self.edit_local(one))
+                m.add_command(label='  Open with…', command=lambda: self.edit_local(one, force_ask=True))
             elif one:
                 m.add_command(label='  Open folder', command=lambda: self.local_go(one))
             m.add_command(label='  Show in Explorer', command=lambda: self._safe(mt.show_in_folder, sel[0]))
@@ -3402,8 +3479,7 @@ class App(*_BASES):
             m.add_separator()
             if one and not one.is_dir:
                 m.add_command(label='  Edit in place', accelerator='Enter', command=lambda: self.edit_selected(one.name))
-                m.add_command(label='  Open with…',
-                              command=lambda: self.edit_remote_path(paths[0], opener=mt.open_with_dialog))
+                m.add_command(label='  Open with…', command=lambda: self.edit_selected(one.name, force_ask=True))
                 m.add_command(label='  Preview', accelerator='Space', command=self.preview_selected)
                 m.add_command(label='  Follow live (log viewer)…', command=lambda: self.follow_log(paths[0]))
             elif one:
@@ -3437,6 +3513,11 @@ class App(*_BASES):
 
     def _local_open_file(self, path: str, editor: str):
         self._safe(mt.default_opener, path, editor)
+
+    def edit_local(self, path: str, force_ask: bool = False):
+        cmd = self.choose_program(path, force_ask)
+        if cmd is not None:
+            self._safe(self.opener_for(cmd, path), path)
 
     def _upload_to_tab(self, paths, tab):
         with self.using(tab):

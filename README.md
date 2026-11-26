@@ -18,7 +18,9 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
     preview, rename, delete, permissions (chmod), copy path, new folder, sync this folder.
 - **Edit in place.**
   - A server file opens in your editor, and every save is uploaded back.
-  - Text files go to Notepad++, VS Code or Notepad.
+  - A pop-up asks which program to use (Notepad, Notepad++, VS Code … whatever is installed, the
+    Windows default program, or any other program). Tick "Always use this" to stop being asked
+    for that kind of file; Settings > Edit in place can make it ask again.
   - If Windows has no program for a file type, MadDrop falls back to Notepad. This fixes the
     "The system cannot find the file specified" error on `.xml`.
   - You can pick the editor in Settings.
