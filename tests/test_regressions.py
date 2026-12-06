@@ -815,11 +815,29 @@ threading.Thread(target=strict.serve_forever, daemon=True).start()
 SS = core.ConnectionSettings('FTP', '127.0.0.1', strict.socket.getsockname()[1], 'u', 'p')
 shutil.rmtree(srv_path('Fast'), ignore_errors=True)
 rep16 = Logs()
+# which order each data connection was opened in (seen from MadDrop's side: the server's own view
+# races - a data connection already open may not be registered yet when the command arrives)
+orders = []
+_orig_open = core._FtpLog._open_data
+
+
+def _spy_open(self, cmd, rest=None):
+    orders.append(bool(self.passiveserver and self.early_cmd))
+    return _orig_open(self, cmd, rest)
+
+
+core._FtpLog._open_data = _spy_open
 res = core.Uploader(lambda: core.make_remote(SS), rep16, workers=3, retry_delay=0.1).run([pc16], '/')
 check('a server that wants the old order: MadDrop switches back and every file arrives',
       not res.failed and len(os.listdir(srv_path('Fast'))) == 12, (res.summary(), len(StrictOrder.refused)))
-check('... and remembers it for every connection to that server (no repeated refusals)',
-      0 < len(StrictOrder.refused) <= 3 and ('127.0.0.1', SS.port) in core._EARLY_REFUSED, len(StrictOrder.refused))
+first_run_early = sum(orders)
+orders.clear()
+shutil.rmtree(srv_path('Fast'), ignore_errors=True)
+core.Uploader(lambda: core.make_remote(SS), Logs(), workers=3, retry_delay=0.1).run([pc16], '/')
+core._FtpLog._open_data = _orig_open
+check('... and remembers it for every connection to that server (no new-order attempts afterwards)',
+      ('127.0.0.1', SS.port) in core._EARLY_REFUSED and 0 < first_run_early <= 3 and not any(orders),
+      (first_run_early, sum(orders)))
 # (not close_all(): pyftpdlib servers share one IOLoop - it would stop the main test server too)
 
 
@@ -901,15 +919,20 @@ check('delete: a file that cannot be deleted is reported; its folders stay, ever
 
 make_tree('Del4', 200)
 cancel17 = threading.Event()
+removed17 = []
 
 
-class CancelSoon(DelRep):
-    def delete_progress(self, done, total, scanning):
-        if done >= 30:
+class CancelAfter30(core.FtpRemote):
+    """Presses Cancel right after the 30th file is deleted (from inside the delete, so a fast
+    machine cannot finish everything before the Cancel lands)."""
+    def remove(self, path):
+        super().remove(path)
+        removed17.append(path)
+        if len(removed17) >= 30:
             cancel17.set()
 
 
-res = core.delete_many(lambda: core.make_remote(S), [('/Del4', True)], CancelSoon(), cancel17, workers=3)
+res = core.delete_many(lambda: CancelAfter30(S), [('/Del4', True)], DelRep(), cancel17, workers=3)
 remaining = sum(1 for _ in Path(srv_path('Del4')).rglob('*.xml'))
 check('delete: Cancel stops it part-way, and says so', res.cancelled and 0 < remaining < 201, (res.summary(), remaining))
 
