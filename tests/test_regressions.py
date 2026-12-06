@@ -913,6 +913,47 @@ res = core.delete_many(lambda: core.make_remote(S), [('/Del4', True)], CancelSoo
 remaining = sum(1 for _ in Path(srv_path('Del4')).rglob('*.xml'))
 check('delete: Cancel stops it part-way, and says so', res.cancelled and 0 < remaining < 201, (res.summary(), remaining))
 
+# ------------------------------------------------------------- 18. scripts refused in binary mode
+class NoBinaryScripts(FTPHandler):
+    """Like some game hosts: .bat / .sh refused in binary mode ("550 Access denied"), accepted in
+    text mode (which is how FileZilla sends them)."""
+    refused = []
+
+    def ftp_STOR(self, file, mode='w'):
+        if file.lower().endswith(('.bat', '.sh')) and self._current_type == 'i':
+            NoBinaryScripts.refused.append(os.path.basename(file))
+            self._shutdown_connecting_dtp()
+            self.respond('550 %s: Access denied.' % os.path.basename(file))
+            return
+        return super().ftp_STOR(file, mode)
+
+
+nbs = ThreadedFTPServer(('127.0.0.1', 0), type('HB', (NoBinaryScripts,), {
+    'authorizer': strict_auth, 'passive_ports': range(33100, 33200)}))
+threading.Thread(target=nbs.serve_forever, daemon=True).start()
+SB = core.ConnectionSettings('FTP', '127.0.0.1', nbs.socket.getsockname()[1], 'u', 'p')
+pc18 = os.path.join(D, 'pc18', 'MadColony', 'Source')
+bat = b'@echo off\r\nrem build the mod\r\n' + b'x' * 20000 + b'\r\n'   # one long line too
+sh = b'#!/bin/sh\necho build\n'
+put(os.path.join(pc18, 'build.bat'), bat)
+put(os.path.join(pc18, 'build.sh'), sh)
+put(os.path.join(pc18, 'Mod.cs'), b'class Mod {}\n')
+put(os.path.join(pc18, 'tool.bat'), b'MZ\x00\x01 not really text')
+logs18 = Logs()
+res = core.Uploader(lambda: core.make_remote(SB), logs18, workers=2).run([os.path.dirname(pc18)], '/')
+got = lambda n: read(srv_path('MadColony', 'Source', n)) if os.path.exists(srv_path('MadColony', 'Source', n)) else None
+# (text mode lets the SERVER store line ends its own way: this Linux test server keeps LF, a
+# Windows host keeps CRLF - the same as with FileZilla)
+check('scripts the server refuses in binary mode are sent in text mode, like FileZilla',
+      got('build.bat') is not None and got('build.bat').replace(b'\r\n', b'\n') == bat.replace(b'\r\n', b'\n')
+      and got('build.sh') == sh, (res.failed, (got('build.bat') or b'')[:40]))
+check('... other files still go in binary mode, untouched', got('Mod.cs') == b'class Mod {}\n'
+      and NoBinaryScripts.refused.count('Mod.cs') == 0)
+check('... the Log says why', any('text mode' in l and 'build.bat' in l for l in logs18.lines))
+check('... a file that is not text is never converted: it fails with the server\'s reason',
+      [f for f, _ in res.failed] == ['MadColony/Source/tool.bat'] and 'Access denied' in res.failed[0][1]
+      and got('tool.bat') is None, res.failed)
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')

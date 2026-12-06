@@ -909,6 +909,15 @@ def _mtime_unsupported(exc: BaseException) -> bool:
     return False
 
 
+def _looks_text(path: str) -> bool:
+    """A plain text file (no NUL bytes in its first 8 KB) - safe to send in FTP text mode."""
+    try:
+        with open(path, 'rb') as fh:
+            return b'\x00' not in fh.read(8192)
+    except OSError:
+        return False
+
+
 def _reply_code(exc: BaseException) -> str:
     return str(exc).strip()[:3]
 
@@ -1303,7 +1312,35 @@ class FtpRemote(Remote):
                     self.log('Server refused REST - using APPE to resume.')
                     fh.seek(offset)
                     self.ftp.storbinary('APPE ' + p, fh, CHUNK, cb)
-        self._op('STOR', remote, go)
+        try:
+            self._op('STOR', remote, go)
+        except FtpOpError as e:
+            # Some game-host servers refuse script files (.bat, .sh ...) sent in binary mode but take
+            # them in text mode - which is how FileZilla ("Auto" transfer type) sends those. A text
+            # file the server refused gets one more try that way.
+            if offset or _reply_code(e) != '550' or not _looks_text(local):
+                raise
+            self.log(f'The server refused {posixpath.basename(remote)} in binary mode ({e.reply}); sending it in '
+                     f'text mode, as FileZilla does for this kind of file.')
+
+            def go_text(p):
+                try:
+                    self.ftp.voidcmd('TYPE A')
+                    with open(local, 'rb') as fh, self.ftp.transfercmd('STOR ' + p) as conn:
+                        for line in fh:          # FTP text mode: every line ends in CRLF
+                            if line.endswith(b'\n') and not line.endswith(b'\r\n'):
+                                line = line[:-1] + b'\r\n'
+                            conn.sendall(line)
+                            cb(line)
+                        if isinstance(conn, ssl.SSLSocket):
+                            conn.unwrap()
+                    self.ftp.voidresp()
+                finally:
+                    try:
+                        self._binary()
+                    except Exception:
+                        pass
+            self._op('STOR', remote, go_text)
 
     def download(self, remote, local, progress, cancel=None, expect=None):
         """RETR into <local>.part, then rename. A `.part` left by a dropped link is continued

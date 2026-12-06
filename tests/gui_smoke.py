@@ -173,7 +173,8 @@ app.prompt = lambda *a, **k: 'ModInfo2.xml'
 app.local_rename(p)
 check('local rename', os.path.exists(os.path.join(src, 'MadColony', 'ModInfo2.xml')))
 app.local_delete([os.path.join(src, 'MadColony', 'ModInfo2.xml')])
-check('local delete', not os.path.exists(os.path.join(src, 'MadColony', 'ModInfo2.xml')))
+# deleting on the PC runs in the background (so a big folder can't freeze the window)
+check('local delete', wait(lambda: not os.path.exists(os.path.join(src, 'MadColony', 'ModInfo2.xml')), 10))
 
 # cleanup server
 r = remote()
