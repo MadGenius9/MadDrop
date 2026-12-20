@@ -38,6 +38,9 @@ jobs:
       - name: Smoke test (imports, Recycle Bin + editor helpers, updater parsing)
         shell: python
         run: |
+          # GitHub runs this from a file in its temp folder, so add the checkout to the import path
+          import os, sys
+          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
           import mod_core, mod_tools, mad_update, moddrop_gui
           assert mad_update.is_newer('3.2', '3.1') and not mad_update.is_newer('3.1', '3.1')
           print('editor:', mod_tools.find_editor())
