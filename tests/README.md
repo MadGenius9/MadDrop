@@ -24,6 +24,13 @@ python tests/test_engine.py 127.0.0.1 mdtest mdpass123 2222 2121 2990 path/to/ss
 xvfb-run python tests/gui_smoke.py
 ```
 
+`gui_extras.py` (compare, bookmarks, log viewer, scheduled backups) reads the SSH key for its
+backup checks from `MADDROP_TEST_KEY`:
+
+```
+MADDROP_TEST_KEY=path/to/ssh_private_key xvfb-run python tests/gui_extras.py
+```
+
 `test_engine.py` checks the following:
 
 - trust on first use and changed-key refusal (SFTP + FTPS)
@@ -44,6 +51,47 @@ xvfb-run python tests/gui_smoke.py
 - edit in place
 - copy between server tabs
 - local rename and delete
+
+`ftp_roundtrips.py` counts the FTP commands (network round trips) MadDrop sends per file for
+uploads, re-uploads, sync, download, sync preview and delete. `--list-only` hides MLSD like older
+servers; `--latency 50` adds 50 ms per reply and times each step:
+
+```
+python tests/ftp_roundtrips.py --list-only --latency 50
+```
+
+`ftp_speed.py` times uploads of many small files (and one big file) at 3, 6 and 10 connections
+through `latency_proxy.py`, a relay that delays every packet like a far-away server (40 ms round
+trip by default):
+
+```
+python tests/ftp_speed.py --rtt 40 --files 300
+```
+
+`gui_theme.py` checks the light/dark switch: it must not reload the file lists, must leave no
+widget (shown or hidden) in the old colours, and must be quick:
+
+```
+xvfb-run python tests/gui_theme.py
+```
+
+`gui_delete.py` checks Ctrl+A (both panes, and that a text box keeps its own Ctrl+A), that
+deleting on the PC never freezes the window, and that deleting on the server runs as a job with
+progress (it starts its own FTP server):
+
+```
+xvfb-run python tests/gui_delete.py
+```
+
+`gui_edit.py` checks Edit in place with the "Open with" pop-up: it asks which program to use,
+"Always use this" remembers it per file type, Open with… always asks, Settings can forget the
+choices, and a program that will not start gives a plain error (it starts its own FTP server):
+
+```
+xvfb-run python tests/gui_edit.py
+```
+
+`gui_smoke.py` needs `serverconfig.xml` (any text) in the SFTP user's home folder for its edit check.
 
 `gui_stress.py` starts its own FTP server and uploads 11,000 tiny files through the real window
 (`--skip` runs it again in Sync mode so every file is skipped). It fails if the window ever goes

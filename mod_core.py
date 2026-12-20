@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import calendar
+import dataclasses
+import codecs
 import errno
 import hashlib
 import collections
@@ -47,6 +49,8 @@ DEFAULT_PORTS = {'SFTP': 22, 'FTP': 21, 'FTPS': 21}
 PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
 SFTP_RESUME_BACK = 524288
+SAFE_SUFFIX = '.maddrop-part'   # temporary upload name with "safe overwrite" (.<name>.maddrop-part)
+SAFE_OLD_SUFFIX = '.maddrop-old'  # the old file, set aside while the new one is moved in
 RESUME_CHECK = 65536   # bytes compared before continuing a file the server already has part of
 IGNORED_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store'}
 JUNK_NAMES = {'thumbs.db', 'desktop.ini', '.ds_store', '.git', '.svn', '__pycache__',
@@ -93,7 +97,7 @@ class TrustError(Exception):
 
 
 class TrustStore:
-    """Remembered server identities (like ssh's known_hosts), saved next to the app as JSON:
+    """Remembered server identities (like ssh's known_hosts), saved in data_dir() as JSON:
     {"sftp|host|port": {"fp": "SHA256:...", "type": "ssh-ed25519", "added": 1731700000}, ...}"""
 
     def __init__(self, path: Optional[Path] = None):
@@ -102,7 +106,7 @@ class TrustStore:
         self._lock = threading.Lock()
 
     def _file(self) -> Path:
-        return Path(self.path) if self.path else app_dir() / KNOWN_HOSTS_FILE_NAME
+        return Path(self.path) if self.path else data_dir() / KNOWN_HOSTS_FILE_NAME
 
     def _load(self) -> dict:
         if self._data is None:
@@ -491,6 +495,51 @@ class Remote:
     def remove(self, path: str): raise NotImplementedError
     def rmdir(self, path: str): raise NotImplementedError
     def rename(self, old: str, new: str): raise NotImplementedError
+
+    def replace(self, src: str, dst: str, backup: Optional[str] = None):
+        """Rename src to dst, replacing dst if it exists, without ever leaving dst's name empty
+        while the old file is gone. Servers whose rename refuses an existing target (IIS,
+        FileZilla Server): dst is first renamed aside to `backup` (never deleted), src is moved
+        in, and only then is the backup removed. If moving src in fails, the backup is renamed
+        back at once; if even that is impossible (the connection died), the backup is still on
+        the server under its own name - Uploader puts it back on a fresh connection."""
+        try:
+            self.rename(src, dst)
+            return
+        except CancelledError:
+            raise
+        except Exception as first:
+            err = first
+        d, name = posixpath.split(dst)
+        backup = backup or rjoin(d, f'.{name}{SAFE_OLD_SUFFIX}')
+        try:
+            self.rename(dst, backup)
+        except CancelledError:
+            raise
+        except Exception:
+            # A backup left by an earlier interrupted swap can block this rename. Only clear it
+            # when dst is really there (so the backup is not the only copy), then try once more.
+            try:
+                if self.stat(dst) is None or self.stat(backup) is None:
+                    raise err
+                self.remove(backup)
+                self.rename(dst, backup)
+            except CancelledError:
+                raise
+            except Exception:
+                raise err
+        try:
+            self.rename(src, dst)
+        except BaseException:
+            try:
+                self.rename(backup, dst)          # undo: the old file goes back under its name
+            except Exception:
+                pass
+            raise
+        try:
+            self.remove(backup)
+        except Exception:
+            pass
     def set_mtime(self, path: str, mtime: int): raise NotImplementedError
     def chmod(self, path: str, mode: int): raise NotImplementedError
 
@@ -605,6 +654,49 @@ def _part_remove(tmp: str):
 
 
 # -------------------------------------------------------------------------------------- FTP
+# FTP names are bytes; most servers send UTF-8, some send their own codepage (Windows-1252 ...).
+# This codec is UTF-8, except that bytes which are not UTF-8 survive as placeholder characters
+# (surrogateescape, as Python does for Linux file names) and are sent back as the same bytes.
+# So a listing never breaks on such a name, and RETR/DELE/RNFR of it still find the file.
+FTP_ENCODING = 'utf-8-maddrop'
+
+
+class _SescEncoder(codecs.IncrementalEncoder):
+    def __init__(self, errors='strict'):
+        super().__init__('surrogateescape')
+
+    def encode(self, input, final=False):
+        return codecs.utf_8_encode(input, self.errors)[0]
+
+
+class _SescDecoder(codecs.BufferedIncrementalDecoder):
+    def __init__(self, errors='strict'):
+        super().__init__('surrogateescape')
+
+    _buffer_decode = staticmethod(codecs.utf_8_decode)
+
+
+def _ftp_codec(name):
+    if name.replace('-', '_') != 'utf_8_maddrop':
+        return None
+    return codecs.CodecInfo(
+        name=FTP_ENCODING,
+        encode=lambda s, errors='strict': codecs.utf_8_encode(s, 'surrogateescape'),
+        decode=lambda b, errors='strict': codecs.utf_8_decode(b, 'surrogateescape', True),
+        incrementalencoder=_SescEncoder, incrementaldecoder=_SescDecoder)
+
+
+codecs.register(_ftp_codec)
+
+
+def local_name(name: str) -> str:
+    """The name to save a server file under on this PC. A name that was not UTF-8 on the server
+    (it holds placeholder characters) is read as Windows-1252 - the usual case: 'Caf\xe9' -> 'Café'."""
+    if not any('\udc80' <= ch <= '\udcff' for ch in name):
+        return name
+    return name.encode('utf-8', 'surrogateescape').decode('cp1252', 'replace')
+
+
 class FtpOpError(ftplib.error_perm):
     """An FTP command was refused. Remembers WHICH command and path, so the message
     can say exactly what failed (str() is still the plain server reply)."""
@@ -618,6 +710,9 @@ class FtpOpError(ftplib.error_perm):
         if self.tried:
             s += f' (I also tried {self.tried})'
         return s
+
+
+_EARLY_REFUSED = set()        # (host, port) of servers that want the data connection before the command
 
 
 class _FtpLog:
@@ -652,6 +747,8 @@ class _FtpLog:
 
     def _redundant(self, cmd: str) -> bool:
         up = cmd.upper()
+        if up == 'TYPE A' and self._list_binary and self.cur_type == 'I':
+            return True
         if up.startswith('TYPE '):
             return self.cur_type == up[5:].strip()
         if up.startswith('OPTS MLST'):
@@ -665,17 +762,46 @@ class _FtpLog:
         elif up.startswith('OPTS MLST'):
             self.mlst_opts = up
 
+    # -- pipelining: a command whose answer can wait --------------------------------------------
+    # Each FTP command costs a round trip to the server. A command that nothing waits on (the date
+    # of the file just uploaded) is sent at once and its reply is read just before the next
+    # command's reply, so the two share one round trip.
+    _pending = None
+
+    def send_later(self, cmd: str, on_error: Optional[Callable[[str, BaseException], None]] = None):
+        self.putcmd(cmd)
+        if self._pending is None:
+            self._pending = collections.deque()
+        self._pending.append((cmd, on_error))
+
+    def drain(self):
+        """Read the replies of commands sent with send_later (in order). A refusal goes to that
+        command's on_error; a dead connection raises as usual."""
+        while self._pending:
+            cmd, on_error = self._pending.popleft()
+            try:
+                self.getresp()
+            except (ftplib.error_reply, ftplib.error_temp, ftplib.error_perm) as e:
+                if on_error is not None:
+                    on_error(cmd, e)
+
     def sendcmd(self, cmd):
         if self._redundant(cmd):
             return '200 (already set)'
-        resp = super().sendcmd(cmd)
+        self.putcmd(cmd)
+        self.drain()
+        resp = self.getresp()
         self._after_ok(cmd)
         return resp
 
     def voidcmd(self, cmd):
         if self._redundant(cmd):
             return '200 (already set)'
-        resp = super().voidcmd(cmd)
+        self.putcmd(cmd)
+        self.drain()
+        resp = self.getresp()
+        if resp[:1] != '2':
+            raise ftplib.error_reply(resp)
         self._after_ok(cmd)
         return resp
 
@@ -687,10 +813,69 @@ class _FtpLog:
         self.cur_dir = dirname if dirname.startswith('/') else None
         return resp
 
+    # The transfer command (STOR, RETR, LIST ...) goes out while the data connection is being made,
+    # instead of after: the server's "150 ready" and the TCP connect then take one round trip
+    # between them, not two. A server that answers 425 to that order gets the classic order from
+    # then on.
+    early_cmd = True
+    early_key = None          # (host, port): servers that refused this order, for every connection
+
+    def _early_off(self):
+        self.early_cmd = False
+        if self.early_key is not None:
+            _EARLY_REFUSED.add(self.early_key)
+
+    def _open_data(self, cmd, rest=None):
+        if not (self.passiveserver and self.early_cmd):
+            return ftplib.FTP.ntransfercmd(self, cmd, rest)
+        host, port = self.makepasv()
+        if rest is not None:
+            self.sendcmd('REST %s' % rest)
+        self.putcmd(cmd)
+        try:
+            conn = socket.create_connection((host, port), self.timeout, source_address=self.source_address)
+        except OSError:
+            # the server waits for this data connection and answers the command with an error
+            # when it gives up: read that, so the replies stay in step
+            self._early_off()
+            try:
+                self.getresp()
+            except Exception:
+                pass
+            raise
+        try:
+            resp = self.getresp()
+            if resp[0] == '2':
+                resp = self.getresp()
+            if resp[0] != '1':
+                raise ftplib.error_reply(resp)
+        except ftplib.error_temp as e:
+            if str(e)[:3] in ('425', '426'):
+                self._early_off()
+            conn.close()
+            raise
+        except BaseException:
+            conn.close()
+            raise
+        size = ftplib.parse150(resp) if resp[:3] == '150' else None
+        return conn, size
+
     def ntransfercmd(self, cmd, rest=None):
-        conn, size = super().ntransfercmd(cmd, rest)
+        conn, size = self._open_data(cmd, rest)
         self.data_sock = conn
         return conn, size
+
+    def retrlines(self, cmd, callback=None):
+        """LIST / MLSD without ftplib's 'TYPE A' first: listings read fine in binary mode (it is
+        what FileZilla does), and switching to ASCII and back to binary for the next transfer
+        cost two round trips per folder."""
+        self._list_binary = True
+        try:
+            return super().retrlines(cmd, callback)
+        finally:
+            self._list_binary = False
+
+    _list_binary = False
 
 
 class LoggedFTP(_FtpLog, ftplib.FTP):
@@ -703,7 +888,7 @@ class LoggedFTPTLS(_FtpLog, ftplib.FTP_TLS):
     plain Python ftplib does not do this, which is why some FTPS servers list nothing."""
 
     def ntransfercmd(self, cmd, rest=None):
-        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        conn, size = self._open_data(cmd, rest)
         if self._prot_p:
             session = getattr(self.sock, 'session', None)
             try:
@@ -722,6 +907,15 @@ def _mtime_unsupported(exc: BaseException) -> bool:
     if isinstance(exc, (IOError, OSError)) and not isinstance(exc, (socket.timeout, ConnectionError, EOFError)):
         return 'unsupported' in str(exc).lower()
     return False
+
+
+def _looks_text(path: str) -> bool:
+    """A plain text file (no NUL bytes in its first 8 KB) - safe to send in FTP text mode."""
+    try:
+        with open(path, 'rb') as fh:
+            return b'\x00' not in fh.read(8192)
+    except OSError:
+        return False
 
 
 def _reply_code(exc: BaseException) -> str:
@@ -754,10 +948,12 @@ class FtpRemote(Remote):
             # game hosts mostly use self-signed certificates
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            ftp = LoggedFTPTLS(context=ctx, timeout=s.timeout, encoding='utf-8')
+            ftp = LoggedFTPTLS(context=ctx, timeout=s.timeout, encoding=FTP_ENCODING)
         else:
-            ftp = LoggedFTP(timeout=s.timeout, encoding='utf-8')
+            ftp = LoggedFTP(timeout=s.timeout, encoding=FTP_ENCODING)
         ftp.log_fn = lambda m: self.log(m)
+        ftp.early_key = (s.host.lower(), s.port)
+        ftp.early_cmd = ftp.early_key not in _EARLY_REFUSED
         ftp.connect(s.host, s.port)
         try:
             if self.tls:
@@ -780,6 +976,12 @@ class FtpRemote(Remote):
             self._features = ftp.sendcmd('FEAT').upper()
         except Exception:
             self._features = ''
+        if 'UTF8' in self._features:
+            # FileZilla Server, IIS and others send names in their own codepage until asked
+            try:
+                ftp.sendcmd('OPTS UTF8 ON')
+            except Exception:
+                pass
         self.preserves_mtime = 'MFMT' in self._features
         self._mlsd_ok = self._use_mlsd and 'MLST' in self._features
         if self._mlsd_ok:
@@ -919,13 +1121,10 @@ class FtpRemote(Remote):
             return False
 
     def _list_lines(self, arg_cmd: str) -> List[str]:
+        # names that are not UTF-8 come through as placeholders (see FTP_ENCODING), so a listing
+        # can't fail half-way and leave the server's reply unread
         lines = []
-        try:
-            self.ftp.retrlines(arg_cmd, lines.append)
-        except UnicodeDecodeError:
-            self.ftp.encoding = 'latin-1'
-            lines = []
-            self.ftp.retrlines(arg_cmd, lines.append)
+        self.ftp.retrlines(arg_cmd, lines.append)
         return lines
 
     def listdir(self, path):
@@ -996,12 +1195,29 @@ class FtpRemote(Remote):
         return None
 
     def mkdir(self, path):
-        """Create a folder. Returns False if it was already there, True if just created."""
+        """Create a folder. Returns False if it was already there, True if just created.
+        A refused MKD is usually "already exists" - said in words by most servers, or as a bare
+        550 by vsftpd and friends; one CWD tells. Only then is CWD <parent> + MKD <name> tried
+        (for servers that refuse absolute paths)."""
+        path = norm_remote(path)
+
+        def exists(reply: str) -> bool:
+            r = reply.lower()
+            return 'exist' in r or 'already' in r
+        if not self._prefer_rel:
+            try:
+                self.ftp.voidcmd('MKD ' + path)
+                return True
+            except ftplib.error_perm as e:
+                if _reply_code(e) in ('530', '532'):
+                    raise
+                if exists(str(e)) or self._is_dir_cwd(path):
+                    return False
         try:
             self._op('MKD', path, lambda p: self.ftp.voidcmd('MKD ' + p))
             return True
         except FtpOpError as e:
-            if 'exist' in e.reply.lower() or 'already' in e.reply.lower():
+            if exists(e.reply):
                 return False
             raise
 
@@ -1034,6 +1250,16 @@ class FtpRemote(Remote):
     def set_mtime(self, path, mtime):
         ts = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime('%Y%m%d%H%M%S')
         self._op('MFMT', path, lambda p: self.ftp.voidcmd(f'MFMT {ts} {p}'))
+
+    def set_mtime_later(self, path, mtime, on_error: Callable[[BaseException], None]) -> bool:
+        """Send MFMT without waiting for the answer (see _FtpLog.send_later): saves a round trip
+        per uploaded file. Returns False when it must be done the normal way (servers that
+        need CWD + bare names). A refusal comes to on_error with the next command."""
+        if self._prefer_rel:
+            return False
+        ts = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime('%Y%m%d%H%M%S')
+        self.ftp.send_later(f'MFMT {ts} {norm_remote(path)}', lambda cmd, e: on_error(e))
+        return True
 
     def chmod(self, path, mode):
         self._op('SITE CHMOD', path, lambda p: self.ftp.voidcmd(f'SITE CHMOD {mode & 0o7777:o} {p}'))
@@ -1086,7 +1312,35 @@ class FtpRemote(Remote):
                     self.log('Server refused REST - using APPE to resume.')
                     fh.seek(offset)
                     self.ftp.storbinary('APPE ' + p, fh, CHUNK, cb)
-        self._op('STOR', remote, go)
+        try:
+            self._op('STOR', remote, go)
+        except FtpOpError as e:
+            # Some game-host servers refuse script files (.bat, .sh ...) sent in binary mode but take
+            # them in text mode - which is how FileZilla ("Auto" transfer type) sends those. A text
+            # file the server refused gets one more try that way.
+            if offset or _reply_code(e) != '550' or not _looks_text(local):
+                raise
+            self.log(f'The server refused {posixpath.basename(remote)} in binary mode ({e.reply}); sending it in '
+                     f'text mode, as FileZilla does for this kind of file.')
+
+            def go_text(p):
+                try:
+                    self.ftp.voidcmd('TYPE A')
+                    with open(local, 'rb') as fh, self.ftp.transfercmd('STOR ' + p) as conn:
+                        for line in fh:          # FTP text mode: every line ends in CRLF
+                            if line.endswith(b'\n') and not line.endswith(b'\r\n'):
+                                line = line[:-1] + b'\r\n'
+                            conn.sendall(line)
+                            cb(line)
+                        if isinstance(conn, ssl.SSLSocket):
+                            conn.unwrap()
+                    self.ftp.voidresp()
+                finally:
+                    try:
+                        self._binary()
+                    except Exception:
+                        pass
+            self._op('STOR', remote, go_text)
 
     def download(self, remote, local, progress, cancel=None, expect=None):
         """RETR into <local>.part, then rename. A `.part` left by a dropped link is continued
@@ -1361,6 +1615,14 @@ class SftpRemote(Remote):
     def remove(self, path):
         self.sftp.remove(norm_remote(path))
 
+    def replace(self, src, dst, backup=None):
+        try:
+            self.sftp.posix_rename(norm_remote(src), norm_remote(dst))   # OpenSSH: atomic overwrite
+            return
+        except IOError:
+            pass
+        super().replace(src, dst, backup)
+
     def rmdir(self, path):
         self.sftp.rmdir(norm_remote(path))
 
@@ -1563,6 +1825,7 @@ class Reporter:
     def scan_progress(self, folders: int, files: int, current: str, skipped: int): pass
     def scan_done(self, folders: int, files: int, skipped: int): pass
     def connections(self, active: int, wanted: int): pass
+    def delete_progress(self, done: int, total: int, scanning: bool): pass
 
 
 @dataclass
@@ -1658,15 +1921,21 @@ class _Conn:
         while True:
             if eng.cancel.is_set():
                 raise CancelledError()
+            logged_in = False
             try:
                 self.ensure()
+                logged_in = True
                 return fn()
             except CancelledError:
                 raise
             except Exception as e:
                 if eng.cancel.is_set():
                     raise CancelledError()
-                if not is_retryable(e, self.connected_before) or attempt >= eng.retries:
+                # "530 not logged in" on a connection that WAS logged in: the server dropped the
+                # session's login (an idle logout, a server restart behind a proxy). Reconnecting
+                # logs in again; if that login is refused, ensure() raises 530 and it is fatal.
+                relogin = logged_in and isinstance(e, ftplib.error_perm) and str(e).startswith('530')
+                if not (relogin or is_retryable(e, self.connected_before)) or attempt >= eng.retries:
                     raise
                 attempt += 1
                 delay = min(30.0, eng.retry_delay * 2 ** (attempt - 1))
@@ -1773,6 +2042,7 @@ class _Engine:
         self.files_total = self.bytes_total = 0
         self.files_done = self.done_bytes = 0
         self.inflight = 0
+        self.holding = 0          # tasks taken by a worker and not finished (they may be put back)
         self.conn_fail = 0
         self.live = 0
         self.scan_folders = self.scan_files = self.junk = 0
@@ -1845,24 +2115,34 @@ class _Engine:
         self.rep.log(f'Scan finished: {self.scan_folders} folder(s), {self.scan_files} file(s) found.{extra}')
 
     def _take(self, block: bool = True):
-        """Next task, or None when there will never be another (or we were told to stop)."""
+        """Next task, or None when there will never be another (or we were told to stop).
+        The caller must _release() every task it gets. While another worker still holds a task,
+        an idle worker keeps waiting: that task comes back to the queue if its worker cannot
+        open its connection, and someone has to be left to take it."""
         with self.cv:
             while True:
                 if self.stop or self.cancel.is_set():
                     return None
                 if self.q:
+                    self.holding += 1
                     return self.q.popleft()
                 if self._deferred:
                     # files set aside while a conflict dialog was open
                     if not self._ask_lock.locked() or self._sticky:
+                        self.holding += 1
                         return self._deferred.popleft()
                     if not block:
                         return None
                     self.cv.wait(0.1)
                     continue
-                if self.scan_finished or not block:
+                if not block or (self.scan_finished and self.holding == 0):
                     return None
                 self.cv.wait(0.1)
+
+    def _release(self):
+        with self.cv:
+            self.holding -= 1
+            self.cv.notify_all()
 
     def _defer(self, task):
         with self.cv:
@@ -1958,6 +2238,18 @@ class _Engine:
         if self.cancel_hit:
             res.cancelled = True
             self.rep.log('Cancelled by user.')
+        else:
+            # Nothing may be left behind unreported: a task still queued here was never done
+            # (every connection that could take it had gone) - count it as failed, not as done.
+            with self.cv:
+                left = list(self.q) + list(self._deferred)
+                self.q.clear()
+                self._deferred.clear()
+            left = [t for t in left if not isinstance(t, _DirTask)]
+            if left:
+                self.rep.log(f'{len(left)} file(s) were not attempted - no connection was left to take them. '
+                             f'Use Retry failed.')
+                self._not_attempted(left)
         res.junk_skipped = self.junk
 
     def _scan_only(self, scan):
@@ -2021,20 +2313,21 @@ class _Engine:
                         if self.cancel.is_set():
                             raise CancelledError()
                         return
-                if idx > 0 and not conn.connected:
-                    if not self._open_extra(conn, task):
-                        return
-                    if not counted:
-                        counted = True
-                        self._live(1)
-                    elif conn.connected:
-                        pass
-                while not self.prep_done.wait(0.05):
-                    if self.cancel.is_set():
-                        raise CancelledError()
-                    if self.stop:
-                        return
-                self._process(conn, task)
+                try:
+                    if idx > 0 and not conn.connected:
+                        if not self._open_extra(conn, task):
+                            return
+                        if not counted:
+                            counted = True
+                            self._live(1)
+                    while not self.prep_done.wait(0.05):
+                        if self.cancel.is_set():
+                            raise CancelledError()
+                        if self.stop:
+                            return
+                    self._process(conn, task)
+                finally:
+                    self._release()
         finally:
             if counted:
                 self._live(-1)
@@ -2084,6 +2377,13 @@ class _Engine:
 
     def _not_attempted(self, tasks):
         raise NotImplementedError
+
+    def _needs_exact_dates(self) -> bool:
+        """Is the other side's exact date needed for a conflict? For "newer", always; for "ask",
+        only until the user picks an answer "for all" (then no dialog will show the dates)."""
+        if self._sticky:
+            return self._sticky == 'newer'
+        return self.conflict_mode in ('ask', 'newer')
 
     def _resolve_conflict(self, c: 'Conflict') -> str:
         """Decide what to do with an existing target: 'overwrite', 'skip' or 'rename'.
@@ -2151,15 +2451,21 @@ class Uploader(_Engine):
                  confirm_delete: Optional[Callable[[List[Tuple[str, bool]]], bool]] = None, retries: int = 3,
                  retry_delay: float = 1.0, host_desc: Tuple[str, int, str] = ('', 0, ''),
                  workers: int = DEFAULT_WORKERS, skip_junk: bool = True, conflict_mode: str = 'overwrite',
-                 on_conflict: Optional[Callable[['Conflict'], Tuple[str, bool]]] = None):
+                 on_conflict: Optional[Callable[['Conflict'], Tuple[str, bool]]] = None,
+                 safe_overwrite: bool = False):
         super().__init__(make_remote_fn, reporter, cancel, retries, retry_delay, host_desc, workers, skip_junk,
                          False, conflict_mode, on_conflict)
+        # Safe overwrite: send each file under a temporary name and swap it in when complete, so a
+        # cancel or a dropped link never leaves the server without the old file (slower: about two
+        # more round trips per file that may already exist).
+        self.safe_overwrite = safe_overwrite
         self.sync = sync
         self.delete_extra = delete_extra
         self.confirm_delete = confirm_delete
         self._listing_cache = {}
         self._list_lk = threading.Lock()
         self._list_locks = {}
+        self._swaps = {}          # safe overwrite: target -> (backup, rel) while a swap is under way
         self._made = set()
         self._plan = Plan()
         self.remote_base = '/'
@@ -2275,6 +2581,14 @@ class Uploader(_Engine):
             parent = posixpath.dirname(d)
             if parent and parent != d:
                 self._ensure_dir(conn, parent)
+            if self._lists_folders():
+                # this mode lists folders anyway (to compare files), so the parent's listing
+                # says whether d is already there - cheaper than a failing MKD (or two)
+                e = self._listing(conn, parent).get(posixpath.basename(d))
+                if e is not None and e.is_dir:
+                    with self.lk:
+                        self._made.add(d)
+                    return
 
             def mk():
                 try:
@@ -2291,6 +2605,68 @@ class Uploader(_Engine):
             if created:
                 with self._list_lk:
                     self._listing_cache[d] = {}
+
+    @staticmethod
+    def _backup_name(remote: str) -> str:
+        d, name = posixpath.split(remote)
+        return rjoin(d, f'.{name}{SAFE_OLD_SUFFIX}')
+
+    def _restore_swaps(self):
+        """After the run: a safe-overwrite swap that was cut off (connection died, retries used
+        up, Cancel) may have left the old file set aside and nothing under the real name. Put the
+        old file back - on a fresh connection, the job's own may be dead."""
+        with self.lk:
+            todo = dict(self._swaps)
+            self._swaps.clear()
+        if not todo:
+            return
+
+        def work():
+            r = None
+            try:
+                r = self.make_remote()
+                r.connect()
+                for target, (backup, rel) in todo.items():
+                    try:
+                        if r.stat(backup) is None:
+                            continue
+                        if r.stat(target) is None:
+                            r.rename(backup, target)
+                            self.rep.log(f'Put the old {rel} back (the new copy did not get into place).')
+                        else:
+                            r.remove(backup)
+                    except Exception as e:
+                        self.rep.log(f'Could not put the old {rel} back: {self._fe(e)} - it is on the server as '
+                                     f'{posixpath.basename(backup)}.')
+            except Exception as e:
+                for target, (backup, rel) in todo.items():
+                    self.rep.log(f'Could not check {rel} ({self._fe(e)}). If it is missing on the server, '
+                                 f'the old copy is {backup}.')
+            finally:
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        th.join(20.0)
+
+    def _upload_target(self, t: FileTask) -> str:
+        """Where the bytes go: t.remote, or with safe overwrite a temporary name next to it - unless
+        the folder's listing (already fetched) shows there is no file there to protect."""
+        if not self.safe_overwrite:
+            return t.remote
+        d, name = posixpath.split(t.remote)
+        with self._list_lk:
+            listing = self._listing_cache.get(d)
+        if listing is not None and name not in listing:
+            return t.remote
+        return rjoin(d, f'.{name}{SAFE_SUFFIX}')
+
+    def _lists_folders(self) -> bool:
+        """Will files be checked against the server's folder listings in this run?"""
+        return self.sync or self.resume or self.conflict_mode != 'overwrite' or bool(self._sticky)
 
     def _listing(self, conn: _Conn, rdir: str) -> Dict[str, RemoteEntry]:
         """The server's listing of rdir, fetched once per folder. Only "no such folder" counts as
@@ -2326,8 +2702,14 @@ class Uploader(_Engine):
             return False
         rm = entry.mtime
         if rm is None:
-            st = conn.remote.stat(t.remote)
-            rm = st.mtime if st else None
+            # LIST-only FTP: the size is already known from the listing, so only the date is
+            # missing - one MDTM, not stat()'s CWD + SIZE + MDTM
+            pm = getattr(conn.remote, 'precise_mtime', None)
+            if pm is not None:
+                rm = pm(t.remote)
+            else:
+                st = conn.remote.stat(t.remote)
+                rm = st.mtime if st else None
         if rm is None:
             return False
         if abs(rm - t.mtime) <= MTIME_TOLERANCE:
@@ -2391,6 +2773,7 @@ class Uploader(_Engine):
         return res
 
     def _finish(self, allow_delete: bool, res: Result):
+        self._restore_swaps()
         if res.cancelled:
             self._cleanup_partials()
         elif allow_delete and self.sync and self.delete_extra and self._plan.roots and not res.stopped_early:
@@ -2456,12 +2839,28 @@ class Uploader(_Engine):
                 retry = tries[0] > 0 and reached[0]
                 tries[0] += 1
                 started[0] = True
+                dest = target[0]
                 if retry or self.resume:
-                    conn.remote.upload(t.local, t.remote, progress, self.cancel, resume=True,
+                    conn.remote.upload(t.local, dest, progress, self.cancel, resume=True,
                                        allow_complete=retry)
                 else:
-                    conn.remote.upload(t.local, t.remote, progress, self.cancel)
+                    conn.remote.upload(t.local, dest, progress, self.cancel)
+                if dest != t.remote:
+                    # complete on the server: only now does it replace the old file
+                    backup = self._backup_name(t.remote)
+                    with self.lk:
+                        self._swaps[t.remote] = (backup, t.rel)
+                    conn.remote.replace(dest, t.remote, backup)
+                    with self.lk:
+                        self._swaps.pop(t.remote, None)
+                    if tries[0] > 1:
+                        # an earlier attempt may have set the old file aside and died
+                        try:
+                            conn.remote.remove(backup)
+                        except Exception:
+                            pass
                 self._finish_file(conn, t)
+            target = [self._upload_target(t)]
             self.rep.log(f'Uploading {t.rel} ({human_size(t.size)})')
             self.rep.file_event(t.rel, 'start', t.size)
             conn.retry('Upload ' + t.rel, do_upload)
@@ -2474,8 +2873,10 @@ class Uploader(_Engine):
             self._defer(t)
         except CancelledError:
             if started[0]:
+                # with safe overwrite only the temporary copy is cleaned up - the old file stays
+                part = t if target[0] == t.remote else dataclasses.replace(t, remote=target[0])
                 with self.lk:
-                    self._partials.append(t)
+                    self._partials.append(part)
             raise
         except Exception as e:
             if is_fatal_connect_error(e):
@@ -2501,7 +2902,7 @@ class Uploader(_Engine):
             return 'overwrite'
         dst_mtime = entry.mtime
         pm = getattr(conn.remote, 'precise_mtime', None)
-        if pm is not None and (self.conflict_mode in ('ask', 'newer') or self._sticky == 'newer'):
+        if pm is not None and self._needs_exact_dates():
             exact = conn.retry('Date of ' + t.rel, lambda: pm(t.remote))
             if exact is not None:
                 dst_mtime = exact
@@ -2532,21 +2933,27 @@ class Uploader(_Engine):
         is already confirmed by the server's '226 transfer complete' and the byte count, so there
         is no extra SIZE round trip; SFTP gets a size check, which is one cheap packet.)"""
         r = conn.remote
+
+        def date_failed(e: BaseException, rel=t.rel):
+            if _mtime_unsupported(e):
+                if not getattr(r, 'mtime_unsupported', False):
+                    self.rep.log(f'The server cannot set file dates ({e}); sync will compare sizes and '
+                                 f'upload times instead.')
+                r.preserves_mtime = False
+                r.mtime_unsupported = True
+            else:
+                # a one-off (dropped link, a locked file): this file keeps the upload time,
+                # the next ones still get their dates
+                self.rep.log(f'Could not set the date of {rel}: {e}')
         if getattr(r, 'preserves_mtime', True) and not getattr(r, 'mtime_unsupported', False):
+            later = getattr(r, 'set_mtime_later', None)
             try:
-                r.set_mtime(t.remote, t.mtime)
+                if later is None or not later(t.remote, t.mtime, date_failed):
+                    r.set_mtime(t.remote, t.mtime)
             except CancelledError:
                 raise
             except Exception as e:
-                if _mtime_unsupported(e):
-                    r.preserves_mtime = False
-                    r.mtime_unsupported = True
-                    self.rep.log(f'The server cannot set file dates ({e}); sync will compare sizes and '
-                                 f'upload times instead.')
-                else:
-                    # a one-off (dropped link, a locked file): this file keeps the upload time,
-                    # the next ones still get their dates
-                    self.rep.log(f'Could not set the date of {t.rel}: {e}')
+                date_failed(e)
         mt = None
         if not hasattr(r, 'file_size'):
             st = r.stat(t.remote)
@@ -2671,13 +3078,17 @@ class Uploader(_Engine):
 
 
 def delete_tree(remote: Remote, path: str, cancel: Optional[threading.Event] = None,
-                log: Callable[[str], None] = lambda m: None) -> int:
-    """Delete a remote file or folder (recursively). Returns number of items removed."""
+                log: Callable[[str], None] = lambda m: None, is_dir: Optional[bool] = None) -> int:
+    """Delete a remote file or folder (recursively). Returns number of items removed.
+    `is_dir`: already known (from a listing) - saves asking the server what it is, which on
+    FTP costs CWD + SIZE + MDTM for every single file."""
     path = norm_remote(path)
-    st = remote.stat(path)
-    if st is None:
-        return 0
-    if not st.is_dir:
+    if is_dir is None:
+        st = remote.stat(path)
+        if st is None:
+            return 0
+        is_dir = st.is_dir
+    if not is_dir:
         remote.remove(path)
         log(f'DELETED {path}')
         return 1
@@ -2685,10 +3096,241 @@ def delete_tree(remote: Remote, path: str, cancel: Optional[threading.Event] = N
     for e in remote.listdir(path):
         if cancel is not None and cancel.is_set():
             raise CancelledError()
-        count += delete_tree(remote, rjoin(path, e.name), cancel, log)
+        count += delete_tree(remote, rjoin(path, e.name), cancel, log, e.is_dir)
     remote.rmdir(path)
     log(f'DELETED folder {path}')
     return count + 1
+
+
+@dataclass
+class DeleteResult:
+    deleted: int = 0
+    failed: List[Tuple[str, str]] = field(default_factory=list)
+    cancelled: bool = False
+
+    def summary(self) -> str:
+        s = f'{self.deleted} item(s) deleted'
+        if self.failed:
+            s += f', {len(self.failed)} could not be deleted'
+        if self.cancelled:
+            s += ' (cancelled)'
+        return s
+
+
+def delete_many(make_remote: Callable[[], Remote], items: List[Tuple[str, bool]],
+                reporter: Optional[Reporter] = None, cancel: Optional[threading.Event] = None,
+                workers: int = DEFAULT_WORKERS, retries: int = 3,
+                host_desc: Tuple[str, int, str] = ('', 0, '')) -> DeleteResult:
+    """Delete server files and folders (with everything inside) on several connections at once.
+
+    items: (path, is_dir). Folders are listed (on any free connection, as they are found), every
+    file is deleted on whichever connection is free, and the emptied folders are removed last,
+    deepest first, a whole level at a time. A refused extra login just means fewer connections;
+    a dropped connection is reopened and the step retried."""
+    rep = reporter or Reporter()
+    cancel = cancel or threading.Event()
+    res = DeleteResult()
+    cv = threading.Condition()
+    q = collections.deque()
+    dirs = []
+    n_workers = max(1, min(MAX_WORKERS, int(workers)))
+    # 'connecting': workers still logging in - the others wait for them before deciding the queue
+    # is finished (a slow first login must not leave the work undone)
+    state = {'found': 0, 'done': 0, 'holding': 0, 'listing': 0, 'fatal': None, 'connecting': n_workers}
+    t_report = [0.0]
+    for path, is_dir in items:
+        path = norm_remote(path)
+        if is_dir:
+            q.append(('list', path))
+            dirs.append(path)
+            state['listing'] += 1
+        else:
+            q.append(('del', path))
+            state['found'] += 1
+
+    def report(force=False):
+        now = time.time()
+        if force or now - t_report[0] > 0.1:
+            t_report[0] = now
+            rep.delete_progress(state['done'], state['found'], state['listing'] > 0)
+
+    def fe(e):
+        return friendly_error(e, *host_desc)
+
+    def attempt(r, fn):
+        tries = 0
+        while True:
+            try:
+                if not r.connected:
+                    r.connect()
+                return fn()
+            except CancelledError:
+                raise
+            except Exception as e:
+                if cancel.is_set():
+                    raise CancelledError()
+                if not is_retryable(e, True) or tries >= retries:
+                    raise
+                tries += 1
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                time.sleep(min(5.0, 0.5 * 2 ** tries))
+
+    def take():
+        with cv:
+            while True:
+                if cancel.is_set() or state['fatal'] is not None:
+                    return None
+                if q:
+                    state['holding'] += 1
+                    return q.popleft()
+                if state['holding'] == 0 and state['connecting'] == 0:
+                    return None
+                cv.wait(0.1)
+
+    def worker(idx, r, out):
+        try:
+            try:
+                # log in: the first connection retries a dropped login; an extra one that the
+                # server refuses just drops out (fewer connections)
+                if idx == 0:
+                    attempt(r, lambda: None)
+                else:
+                    r.connect()
+            except CancelledError:
+                return
+            except Exception as e:
+                with cv:
+                    state['login_error'] = e
+                    if is_fatal_connect_error(e):   # wrong password, unknown host ...
+                        state['fatal'] = state['fatal'] or e
+                return
+            else:
+                with cv:
+                    out.append(r)
+                    live = len(out)
+                rep.connections(live, n_workers)
+            finally:
+                with cv:
+                    state['connecting'] -= 1
+                    cv.notify_all()
+            while True:
+                task = take()
+                if task is None:
+                    return
+                kind, path = task
+                try:
+                    if kind == 'list':
+                        entries = attempt(r, lambda: r.listdir(path))
+                        with cv:
+                            for e in entries:
+                                child = rjoin(path, e.name)
+                                if e.is_dir:
+                                    dirs.append(child)
+                                    q.append(('list', child))
+                                    state['listing'] += 1
+                                else:
+                                    q.append(('del', child))
+                                    state['found'] += 1
+                            state['listing'] -= 1
+                    else:
+                        attempt(r, lambda: r.remove(path))
+                        rep.log(f'DELETED {path}')
+                        with cv:
+                            state['done'] += 1
+                            res.deleted += 1
+                except CancelledError:
+                    return
+                except Exception as e:
+                    if is_fatal_connect_error(e):
+                        with cv:
+                            state['fatal'] = state['fatal'] or e
+                        return
+                    msg = fe(e)
+                    rep.log(f'Could not delete {path}: {msg}')
+                    with cv:
+                        res.failed.append((path, msg))
+                        if kind == 'list':
+                            state['listing'] -= 1
+                            # a folder that could not be listed cannot be emptied: keep it
+                            dirs[:] = [d for d in dirs if d != path and not d.startswith(path + '/')]
+                        else:
+                            state['done'] += 1
+                finally:
+                    with cv:
+                        state['holding'] -= 1
+                        cv.notify_all()
+                    report()
+        except Exception as e:
+            with cv:
+                state['fatal'] = state['fatal'] or e
+                cv.notify_all()
+
+    remotes = []
+    threads = []
+    for i in range(n_workers):
+        th_ = threading.Thread(target=worker, args=(i, make_remote(), remotes), daemon=True,
+                               name=f'maddrop-del{i}')
+        th_.start()
+        threads.append(th_)
+    try:
+        for th_ in threads:
+            while th_.is_alive():
+                th_.join(0.1)
+                if cancel.is_set():
+                    for r in list(remotes):
+                        r.kill()
+        if state['fatal'] is not None and not cancel.is_set():
+            raise state['fatal']
+        if not remotes and not cancel.is_set():
+            raise state.get('login_error') or ConnectionError('Could not connect to the server.')
+        if cancel.is_set():
+            res.cancelled = True
+            return res
+        # the folders, now empty: deepest first, each level spread over the connections
+        failed_paths = {p for p, _ in res.failed}
+        pool = [r for r in remotes if r.connected] or remotes[:1]
+        levels = collections.defaultdict(list)
+        for d in dirs:
+            if not any(f == d or f.startswith(d + '/') for f in failed_paths):
+                levels[d.count('/')].append(d)
+        for depth in sorted(levels, reverse=True):
+            todo = collections.deque(levels[depth])
+            lk = threading.Lock()
+
+            def rmd_worker(r):
+                while not cancel.is_set():
+                    with lk:
+                        if not todo:
+                            return
+                        d = todo.popleft()
+                    try:
+                        attempt(r, lambda: r.rmdir(d))
+                        rep.log(f'DELETED folder {d}')
+                        with lk:
+                            res.deleted += 1
+                    except CancelledError:
+                        return
+                    except Exception as e:
+                        with lk:
+                            res.failed.append((d + '/', fe(e)))
+            ts = [threading.Thread(target=rmd_worker, args=(r,), daemon=True) for r in pool]
+            for t_ in ts:
+                t_.start()
+            for t_ in ts:
+                t_.join()
+        if cancel.is_set():
+            res.cancelled = True
+        report(force=True)
+        return res
+    finally:
+        for r in remotes:
+            try:
+                r.close()
+            except Exception:
+                pass
 
 
 # -------------------------------------------------------------------------------- download
@@ -2781,11 +3423,11 @@ class Downloader(_Engine):
                 if e.is_dir:
                     subdirs.append(e)
                 else:
-                    t = DownTask(rjoin(rp, e.name), os.path.join(lp, e.name), e.size or 0, rl + '/' + e.name,
+                    t = DownTask(rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), e.size or 0, rl + '/' + e.name,
                                  e.mtime)
                     self._found(t, t.size, t.rel)
             for e in reversed(subdirs):
-                stack.append((rjoin(rp, e.name), os.path.join(lp, e.name), rl + '/' + e.name))
+                stack.append((rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), rl + '/' + e.name))
             self._scan_tick(rl)
             yield None
 
@@ -2805,9 +3447,9 @@ class Downloader(_Engine):
                     continue
                 is_dir, size = st.is_dir, st.size
             if is_dir:
-                yield from self._scan_remote_dir(conn, rpath, os.path.join(local_dir, name), name)
+                yield from self._scan_remote_dir(conn, rpath, os.path.join(local_dir, local_name(name)), name)
             else:
-                t = DownTask(rpath, os.path.join(local_dir, name), size or 0, name, mt)
+                t = DownTask(rpath, os.path.join(local_dir, local_name(name)), size or 0, name, mt)
                 self._found(t, t.size, t.rel)
                 self._scan_tick(name)
                 yield None
@@ -2891,7 +3533,7 @@ class Downloader(_Engine):
                 st = os.stat(t.local)
                 src_mtime = t.mtime
                 pm = getattr(conn.remote, 'precise_mtime', None)
-                if pm is not None and (self.conflict_mode in ('ask', 'newer') or self._sticky == 'newer'):
+                if pm is not None and self._needs_exact_dates():
                     exact = conn.retry('Date of ' + t.rel, lambda: pm(t.remote))
                     if exact is not None:
                         src_mtime = exact
@@ -3109,6 +3751,27 @@ def app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+PORTABLE_MARKER = 'portable.txt'
+
+
+def data_dir() -> Path:
+    """Where sites, passwords, settings, the transfer queue and trusted servers live: one fixed
+    place per Windows user (%APPDATA%\\MadDrop), whichever folder MadDrop runs from - so a new
+    version unzipped somewhere else still has everything. An empty portable.txt next to the app
+    keeps them next to the app instead (for a USB stick)."""
+    if (app_dir() / PORTABLE_MARKER).exists():
+        return app_dir()
+    if sys.platform == 'win32' and os.environ.get('APPDATA'):
+        d = Path(os.environ['APPDATA']) / 'MadDrop'
+    else:
+        d = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'MadDrop'
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    except OSError:
+        return app_dir()
+
+
 PROFILE_FILE_NAME = 'mod_uploader_profiles.json'
 
 PRESETS = {
@@ -3129,7 +3792,7 @@ PRESETS = {
 
 class ProfileStore:
     def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else app_dir() / PROFILE_FILE_NAME
+        self.path = Path(path) if path else data_dir() / PROFILE_FILE_NAME
         self.data = {'last_profile': '', 'profiles': {}}
         self.load()
 
@@ -3143,7 +3806,8 @@ class ProfileStore:
             pass
 
     def save(self):
-        tmp = str(self.path) + '.tmp'
+        # own temp name per process: the window and a scheduled backup may save at the same time
+        tmp = f'{self.path}.{os.getpid()}.tmp'
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(self.data, fh, indent=2)
         os.replace(tmp, self.path)

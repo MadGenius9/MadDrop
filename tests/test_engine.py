@@ -90,10 +90,13 @@ for proto in ('SFTP', 'FTP', 'FTPS'):
     os.makedirs(dst)
     dl = core.Downloader(lambda s=s: core.make_remote(s), rep, retry_delay=0.2, workers=8)
     r2 = dl.run([(core.rjoin(base, 'Mod'), True, 0)], dst)
-    same = all(md5(os.path.join(src, 'Mod', 'Config', f)) == md5(os.path.join(dst, 'Mod', 'Config', f))
-               for f in os.listdir(os.path.join(src, 'Mod', 'Config')))
-    check(f'{proto}: 8-connection upload+download identical', not r1.failed and not r2.failed and same,
-          f'{r1.summary()} / {r2.summary()}')
+    # report a failed or missing file with the reason, instead of crashing on it
+    names = os.listdir(os.path.join(src, 'Mod', 'Config'))
+    missing = [f for f in names if not os.path.isfile(os.path.join(dst, 'Mod', 'Config', f))]
+    same = not r1.failed and not r2.failed and not missing and all(
+        md5(os.path.join(src, 'Mod', 'Config', f)) == md5(os.path.join(dst, 'Mod', 'Config', f)) for f in names)
+    extra = '' if same else f'  failed: {(r1.failed + r2.failed)[:3]}  missing: {missing[:5]}'
+    check(f'{proto}: 8-connection upload+download identical', same, f'{r1.summary()} / {r2.summary()}{extra}')
     # permissions
     r = core.make_remote(s)
     r.connect()

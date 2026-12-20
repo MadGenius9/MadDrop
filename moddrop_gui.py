@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import itertools
+import json
 import ftplib
 import os
 import posixpath
@@ -29,7 +30,7 @@ import mad_backup
 import moddrop_theme as th
 from moddrop_dialogs import EditingDialog, PreviewWindow, SiteManagerDialog, SyncDialog, master_dialog
 from moddrop_widgets import (Icons, Pane, Segmented, Toasts, Tooltip, apply_tree_style, choose, prompt, Dialog,
-                             conflict_dialog)
+                             conflict_dialog, open_with)
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -54,9 +55,11 @@ CONFLICT_LABELS = {'Always ask': 'ask', 'Overwrite': 'overwrite', 'Skip': 'skip'
 CONFLICT_NAMES = {v: k for k, v in CONFLICT_LABELS.items()}
 DEFAULT_SETTINGS = {'appearance': 'dark', 'game_mods': False, 'reopen_last': False, 'workers': core.DEFAULT_WORKERS,
                     'skip_junk': True, 'conflict': 'ask', 'up_limit_kb': 0, 'down_limit_kb': 0,
-                    'check_updates': True, 'skip_version': '', 'editor': '', 'split_x': 0.5, 'split_y': 0}
-EDITOR_CHOICES = {'Best text editor (Notepad++ / VS Code / Notepad)': '', 'Windows default program': 'windows',
-                  'Notepad': 'notepad.exe'}
+                    'check_updates': True, 'skip_version': '', 'editor': 'ask', 'split_x': 0.5, 'split_y': 0,
+                    'safe_overwrite': False}
+EDITOR_CHOICES = {'Ask every time (pick the program)': 'ask',
+                  'Best text editor (Notepad++ / VS Code / Notepad)': 'best',
+                  'Windows default program': 'windows', 'Notepad': 'notepad.exe'}
 
 
 def fmt_speed(bps: float) -> str:
@@ -76,7 +79,7 @@ def elide(text: str, n: int = 52) -> str:
 
 class _Batch:
     """Everything the workers reported since the window last looked."""
-    __slots__ = ('logs', 'events', 'progress', 'overall', 'scan', 'scan_done', 'conns')
+    __slots__ = ('logs', 'events', 'progress', 'overall', 'scan', 'scan_done', 'conns', 'delete')
 
     def __init__(self):
         self.logs = []
@@ -86,6 +89,7 @@ class _Batch:
         self.scan = None
         self.scan_done = None
         self.conns = None
+        self.delete = None
 
 
 class UiReporter(core.Reporter):
@@ -139,6 +143,9 @@ class UiReporter(core.Reporter):
 
     def connections(self, active, wanted):
         self._add(lambda b: setattr(b, 'conns', (active, wanted)))
+
+    def delete_progress(self, done, total, scanning):
+        self._add(lambda b: setattr(b, 'delete', (done, total, scanning)))
 
 
 class TransferPanel(ctk.CTkFrame):
@@ -473,6 +480,20 @@ class TransferPanel(ctk.CTkFrame):
                 self.file_progress(name, done, total)
         if b.overall is not None:
             self.overall(*b.overall)
+        if b.delete is not None:
+            self.delete_progress(*b.delete)
+
+    def delete_progress(self, done: int, total: int, scanning: bool):
+        if not self.active:
+            return
+        self.over_bar.set(done / total if total else 0)
+        more = '+' if scanning else ''
+        txt = f'Deleting …  {done:,} of {total:,}{more} files'
+        if scanning:
+            txt += '  ·  still finding files'
+        if self.conns[0] > 1:
+            txt += f'  ·  {self.conns[0]} connections'
+        self.stats.configure(text=txt, text_color=th.TEXT)
 
     def begin(self, title: str):
         self.active = True
@@ -808,6 +829,16 @@ class SettingsDialog(Dialog):
                                                button_hover_color=th.BORDER, text_color=th.TEXT, font=app.f_base,
                                                command=lambda v: app.on_settings_changed())
         self.conflict_menu.pack(side='right')
+        self.v_safe = tk.BooleanVar(value=bool(app.settings.get('safe_overwrite', False)))
+        ctk.CTkSwitch(body, text='Safe overwrite (slower)', variable=self.v_safe, font=app.f_base,
+                      progress_color=th.ACCENT, text_color=th.TEXT,
+                      command=self._safe_toggled).pack(anchor='w', pady=(14, 0))
+        ctk.CTkLabel(body, text='Uploads each file under a temporary name and swaps it in once it is complete, so '
+                                'a cancel or a dropped connection never leaves the server without the old file '
+                                '(for example serverconfig.xml). Costs about two extra steps per file that already '
+                                'exists, so big uploads to a far-away server take longer.',
+                     font=app.f_small, wraplength=350, justify='left', text_color=th.MUTED,
+                     anchor='w').pack(fill='x', padx=48)
 
         section('APPEARANCE')
         seg = Segmented(body, app, ['Dark', 'Light'], height=36, width=150, command=lambda v: app.set_appearance(v.lower()))
@@ -836,9 +867,14 @@ class SettingsDialog(Dialog):
                                              text_color=th.TEXT, font=app.f_base, dynamic_resizing=False, width=410,
                                              command=self._editor_picked)
         self.editor_menu.pack(anchor='w')
-        ctk.CTkLabel(body, text='What opens a server file when you press Edit (Enter / double-click). Files with '
-                                'no Windows program fall back to Notepad.', font=app.f_small, text_color=th.MUTED,
-                     anchor='w', justify='left', wraplength=400).pack(fill='x', pady=(4, 0))
+        ctk.CTkLabel(body, text='What opens a server file when you press Edit (Enter / double-click). "Ask every '
+                                'time" shows a list of your programs (Notepad, Notepad++, VS Code …); tick "Always '
+                                'use this" there to stop being asked for that kind of file.', font=app.f_small,
+                     text_color=th.MUTED, anchor='w', justify='left', wraplength=400).pack(fill='x', pady=(4, 0))
+        self.forget_btn = ctk.CTkButton(body, text='', height=30, corner_radius=9, font=app.f_small,
+                                        fg_color=th.PANEL3, hover_color=th.BORDER, text_color=th.TEXT,
+                                        command=self._forget_programs)
+        self._paint_forget()
 
         section('UPDATES')
         upd = ctk.CTkFrame(body, fg_color='transparent')
@@ -915,6 +951,24 @@ class SettingsDialog(Dialog):
             self.v_editor.set(os.path.basename(path))
         else:
             self.app.settings['editor'] = EDITOR_CHOICES.get(label, self.app.settings.get('editor', ''))
+        self.app._save_settings()
+
+    def _paint_forget(self):
+        by_ext = self.app.settings.get('editor_by_ext') or {}
+        if by_ext:
+            names = ', '.join(f'{e} → {mt.program_label(c)}' for e, c in sorted(by_ext.items())[:4])
+            self.forget_btn.configure(text=f'Ask again for every file type ({names}{" …" if len(by_ext) > 4 else ""})')
+            self.forget_btn.pack(anchor='w', pady=(8, 0))
+        else:
+            self.forget_btn.pack_forget()
+
+    def _forget_programs(self):
+        self.app.settings['editor_by_ext'] = {}
+        self.app._save_settings()
+        self._paint_forget()
+
+    def _safe_toggled(self):
+        self.app.settings['safe_overwrite'] = bool(self.v_safe.get())
         self.app._save_settings()
 
     def _check_toggled(self):
@@ -1049,6 +1103,8 @@ class App(*_BASES):
         self._session_no = 0
         self.settings = dict(DEFAULT_SETTINGS)
         self.settings.update(self.store.data.get('settings', {}))
+        if not self.settings.get('editor'):
+            self.settings['editor'] = 'ask'     # the old default ('' = best editor) now asks
         self.store.data['settings'] = self.settings
         self.apply_limits()
         ctk.set_appearance_mode(self.settings['appearance'])
@@ -1384,6 +1440,7 @@ class App(*_BASES):
     def select_session(self, sess: 'Session'):
         if sess is self.cur and sess.remote.winfo_manager():
             return
+        self._flush_theme()       # the tab about to show may still have widgets in the old colours
         old = self.cur
         if old is not None and old is not sess:
             old.remote.grid_remove()
@@ -1464,18 +1521,84 @@ class App(*_BASES):
             m.grab_release()
 
     # -- settings ----------------------------------------------------------------------------
+    THEME_BATCH = 40      # hidden widgets recoloured per idle moment after a light/dark switch
+
+    def _switch_ctk_mode(self, mode: str):
+        """ctk.set_appearance_mode, visible widgets first. CustomTkinter redraws every widget of
+        every tab in one go, which grows with each open tab; here the widgets on screen are done at
+        once (the switch looks instant) and the hidden ones (other tabs, panels not shown) follow
+        in small batches while the window is idle. Showing a tab finishes them first."""
+        self._flush_theme()
+        try:
+            from customtkinter.windows.widgets.appearance_mode.appearance_mode_tracker import \
+                AppearanceModeTracker as T
+            callbacks = list(T.callback_list)
+        except Exception:
+            ctk.set_appearance_mode(mode)
+            return
+        T.appearance_mode_set_by = 'user'
+        T.appearance_mode = 1 if mode == 'dark' else 0
+        name = 'Dark' if mode == 'dark' else 'Light'
+        later = []
+        for cb in callbacks:
+            w = getattr(cb, '__self__', None)
+            try:
+                shown = w is None or not hasattr(w, 'winfo_viewable') or bool(w.winfo_viewable())
+            except Exception:
+                shown = True
+            if shown:
+                try:
+                    cb(name)
+                except Exception:
+                    pass
+            else:
+                later.append(cb)
+        self._theme_later = (name, later)
+        if later:
+            self._theme_job = self.after(1, self._theme_step)
+
+    def _theme_step(self):
+        self._theme_job = None
+        name, later = getattr(self, '_theme_later', ('', []))
+        batch, rest = later[:self.THEME_BATCH], later[self.THEME_BATCH:]
+        for cb in batch:
+            try:
+                cb(name)
+            except Exception:
+                pass
+        self._theme_later = (name, rest)
+        if rest:
+            self._theme_job = self.after(1, self._theme_step)
+
+    def _flush_theme(self):
+        """Recolour whatever a light/dark switch left for later - now."""
+        job = getattr(self, '_theme_job', None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._theme_job = None
+        name, later = getattr(self, '_theme_later', ('', []))
+        self._theme_later = (name, [])
+        for cb in later:
+            try:
+                cb(name)
+            except Exception:
+                pass
+
     def set_appearance(self, mode: str):
         self.mode = mode
         self.settings['appearance'] = mode
-        ctk.set_appearance_mode(mode)
+        self._switch_ctk_mode(mode)
         apply_tree_style(self, mode)
+        # on Windows CustomTkinter hides and re-shows the window to recolour its title bar
+        th.apply_icon(self)
         self.theme_btn.configure(image=self.icons.glyph('sun' if mode == 'dark' else 'moon', 19))
         self._save_settings()
-        self.local_refresh()
-        for t in self.sessions:
-            if t.connected:
-                with self.using(t):
-                    self._show_remote(t.remote_path, list(t.remote_entries.values()))
+        # The file lists need no reload: their colours are ttk styles and tags, which
+        # apply_tree_style has just updated in place, and the icons are the same in both modes.
+        # (Reloading read the PC folder from disk again and rebuilt every row of every tab.)
         self._paint_tabs()
         for pw in (self.vsplit, self.hsplit):
             pw.configure(bg=self._mode_color(th.BG))
@@ -1510,6 +1633,8 @@ class App(*_BASES):
         self.bind('<F5>', lambda e: self._refresh_active())
         self.bind('<BackSpace>', guard(lambda: self._up_active()))
         self.bind('<Delete>', guard(self._delete_key))
+        self.bind('<Control-a>', guard(lambda: self._active().select_all()))
+        self.bind('<Control-A>', guard(lambda: self._active().select_all()))
         self.bind('<F2>', guard(self.rename_selected))
         self.bind('<Control-u>', lambda e: self.upload_selected())
         self.bind('<Control-d>', lambda e: self.download_selected())
@@ -1675,8 +1800,9 @@ class App(*_BASES):
         except Exception:
             traceback.print_exc()
         if ADOPTED:
-            self.toast('Your ModDrop sites came along', f'Copied your saved sites from {ADOPTED} - '
-                       f'passwords, folders and notes included.', 'success')
+            self.toast('Your saved sites came along', f'Copied your sites, passwords and settings from {ADOPTED}. '
+                       f'From now on they are kept in {core.data_dir()}, so new versions find them '
+                       f'wherever you unzip them.', 'success')
         if self.settings.get('check_updates', True):
             self.after(4000, lambda: self.check_updates(manual=False))
         self._backup_after = self.after(20000, self._backup_tick)
@@ -2181,17 +2307,36 @@ class App(*_BASES):
                           details=names[:30], icon='danger')
         if not ans:
             return
-        paths = [core.rjoin(self.remote_path, e.name) for e in sel]
-        self.cancel_event.clear()
+        self.start_delete([(core.rjoin(self.remote_path, e.name), e.is_dir) for e in sel], self.remote_path)
 
-        def fn(r):
-            n = 0
-            for p in paths:
-                n += core.delete_tree(r, p, self.cancel_event, lambda m: self.post(lambda m=m: self.transfers.log(m)))
-            return (r.listdir(self.remote_path), n)
-        self._browser_op(fn, lambda res: (self.toast('Deleted', f'{res[1]} item(s) removed from the server', 'success'),
-                                          self.transfers.log(f'Deleted {res[1]} item(s).'),
-                                          self._show_remote(self.remote_path, res[0])), what='Delete')
+    def start_delete(self, items: List[Tuple[str, bool]], where: str):
+        """Delete on the server as a job in the Transfers panel: progress bar, Cancel, several
+        connections at once (like uploads), and browsing stays free while it runs."""
+        if self._queue_job(f'Delete of {len(items)} item(s) in {where}', lambda: self.start_delete(items, where)):
+            return
+        if not self._begin_job(f'Deleting from {where}'):
+            return
+        s = self.conn
+        rep = UiReporter(self)
+        cancel = self.cancel_event
+        w = int(self.v_workers.get())
+        self.transfers.log(f'Deleting {len(items)} item(s) from {where} with up to {w} connection(s) …')
+
+        def work():
+            try:
+                res = core.delete_many(lambda: core.make_remote(s), items, rep, cancel, workers=w,
+                                       host_desc=(s.host, s.port, s.protocol))
+            except Exception as e:
+                msg = core.friendly_error(e, s.host, s.port, s.protocol)
+                self.post(lambda: self._end_job('Delete failed: ' + msg, False, 'Delete failed', msg))
+                return
+            ok = not res.failed and not res.cancelled
+            if res.failed:
+                self.post(lambda: self.transfers.show_failures(res.failed))
+            self.post(lambda: self._end_job(res.summary(), ok, 'Deleted' if ok else 'Delete finished with problems',
+                                            res.summary() + (f' - first: {res.failed[0][0]}: {res.failed[0][1]}'
+                                                             if res.failed else '')))
+        self.spawn(work).start()
 
     # -- jobs --------------------------------------------------------------------------------
     def on_sync_toggle(self):
@@ -2368,13 +2513,14 @@ class App(*_BASES):
         rep = UiReporter(self)
         cancel = self.cancel_event
         w, junk = int(self.v_workers.get()), bool(self.v_junk.get())
+        safe = self._safe_overwrite()
         kind = 'Upload' if job['kind'] == 'upload' else 'Download'
         dest = job['dest']
 
         def work():
             try:
                 res = mt.run_job(job, lambda: core.make_remote(conn), rep, cancel, workers=w, skip_junk=junk,
-                                 host_desc=(conn.host, conn.port, conn.protocol), retries=6)
+                                 host_desc=(conn.host, conn.port, conn.protocol), retries=6, safe_overwrite=safe)
                 self.post(lambda: (self._finish_batch(kind, res, None, dest), self.local_refresh()))
             except Exception as e:
                 msg = core.friendly_error(e, conn.host, conn.port, conn.protocol)
@@ -2402,6 +2548,9 @@ class App(*_BASES):
                     if cancel.is_set():
                         return ('cancel', False)
         return cb
+
+    def _safe_overwrite(self) -> bool:
+        return bool(self.settings.get('safe_overwrite', False))
 
     def _engine_opts(self, cancel) -> dict:
         return dict(workers=int(self.v_workers.get()), skip_junk=bool(self.v_junk.get()), retries=6,
@@ -2478,6 +2627,7 @@ class App(*_BASES):
         cancel = self.cancel_event
         opts = self._engine_opts(cancel)
         sess = self.sess
+        safe = self._safe_overwrite()
         self._job_start('upload', list(paths), dest)
 
         def confirm_delete(items):
@@ -2502,7 +2652,8 @@ class App(*_BASES):
         def work():
             try:
                 up = core.Uploader(lambda: core.make_remote(s), rep, cancel, sync=sync, delete_extra=delete_extra,
-                                   confirm_delete=confirm_delete, host_desc=(s.host, s.port, s.protocol), **opts)
+                                   confirm_delete=confirm_delete, host_desc=(s.host, s.port, s.protocol),
+                                   safe_overwrite=safe, **opts)
                 res = up.run(paths, dest)
                 self.post(lambda: self._finish_batch('Upload', res, up, dest))
             except Exception as e:
@@ -2607,7 +2758,57 @@ class App(*_BASES):
     # -- edit in place -----------------------------------------------------------------------
     def opener(self, path: str):
         """Open a downloaded server file for editing (see Settings > Edit in place)."""
-        mt.default_opener(path, self.settings.get('editor', ''))
+        mode = self.settings.get('editor') or 'ask'
+        mt.default_opener(path, '' if mode in ('ask', 'best') else mode)
+
+    # -- which program edits a file ------------------------------------------------------------
+    def choose_program(self, name: str, force_ask: bool = False) -> Optional[str]:
+        """The program to open `name` with: asked in a pop-up (Settings > Edit in place: "Ask
+        every time", the default), unless a program was remembered for this file type or a fixed
+        one is set. Returns a command for mt.launch, 'best' (old automatic choice), or None when
+        the pop-up was closed."""
+        ext = os.path.splitext(name)[1].lower()
+        mode = self.settings.get('editor') or 'ask'
+        by_ext = self.settings.setdefault('editor_by_ext', {})
+        if not force_ask:
+            if mode == 'ask':
+                cmd = by_ext.get(ext)
+                if cmd and mt.program_ok(cmd):
+                    return cmd
+            elif mode == 'best' or mt.program_ok(mode):
+                return mode
+        res = open_with(self, os.path.basename(name), mt.installed_programs(), remember_ext=ext,
+                        current=self.settings.get('last_editor', ''))
+        if not res:
+            return None
+        cmd, remember = res
+        self.settings['last_editor'] = cmd
+        if remember and ext:
+            by_ext[ext] = cmd
+        self._save_settings()
+        return cmd
+
+    def opener_for(self, cmd: str, name: str) -> Callable[[str], None]:
+        if cmd == 'best':
+            return lambda p: mt.default_opener(p, '')
+        ext = os.path.splitext(name)[1].lower()
+
+        def run(p):
+            try:
+                mt.launch(cmd, p)
+            except OSError:
+                # don't keep sending this file type to a program that won't start: ask next time
+                self.post(lambda: self._forget_program(ext, cmd), None)
+                raise
+        return run
+
+    def _forget_program(self, ext: str, cmd: str):
+        by_ext = self.settings.get('editor_by_ext', {})
+        if by_ext.get(ext) == cmd:
+            del by_ext[ext]
+        if self.settings.get('last_editor') == cmd:
+            self.settings['last_editor'] = ''
+        self._save_settings()
 
     def _make_edit_manager(self, sess: 'Session'):
         c = sess.conn
@@ -2623,7 +2824,7 @@ class App(*_BASES):
         sess.edit = mt.EditManager(lambda c=c: core.make_remote(c), opener=lambda path: self.opener(path),
                                    notify=notify, site=f'{c.host}:{c.port}:{c.username}')
 
-    def edit_selected(self, name: Optional[str] = None):
+    def edit_selected(self, name: Optional[str] = None, force_ask: bool = False):
         if not self._need_connection():
             return
         if name:
@@ -2633,8 +2834,12 @@ class App(*_BASES):
         if not names:
             self.toast('Edit in place', 'Select a file on the server first.', 'info')
             return
+        cmd = self.choose_program(names[0], force_ask)
+        if cmd is None:
+            return
+        opener = self.opener_for(cmd, names[0])
         for n in names:
-            self.edit_remote_path(core.rjoin(self.remote_path, n))
+            self.edit_remote_path(core.rjoin(self.remote_path, n), opener=opener)
 
     def edit_remote_path(self, path: str, sess: Optional['Session'] = None, opener=None):
         sess = sess or self.sess
@@ -2669,9 +2874,10 @@ class App(*_BASES):
         elif ev == 'error':
             if text and text.startswith('Could not open'):
                 self.toast(f'Could not open {name}', text, 'error')
+                sess.transfers.log(f'{text} ({es.remote})')
             else:
                 self.toast(f'Could not upload {name}', text or es.error, 'error')
-            sess.transfers.log(f'Edit upload FAILED for {es.remote}: {text or es.error}')
+                sess.transfers.log(f'Edit upload FAILED for {es.remote}: {text or es.error}')
         elif ev == 'closed':
             sess.transfers.log(f'Stopped watching {es.remote}')
         self._update_edit_indicator()
@@ -2712,12 +2918,13 @@ class App(*_BASES):
         rep = UiReporter(self)
         cancel = self.cancel_event
         w = int(self.v_workers.get())
+        safe = self._safe_overwrite()
         self.transfers.log(f'Sync: {local} ↔ {remote} ({sum(1 for i in todo if i.checked)} change(s))')
 
         def work():
             try:
                 res = sy.apply(todo, local, remote, lambda: core.make_remote(s), rep, cancel, workers=w,
-                               host_desc=(s.host, s.port, s.protocol), retries=6)
+                               host_desc=(s.host, s.port, s.protocol), retries=6, safe_overwrite=safe)
                 self.post(lambda: self._finish_sync(res))
             except Exception as e:
                 msg = core.friendly_error(e, s.host, s.port, s.protocol)
@@ -2753,6 +2960,7 @@ class App(*_BASES):
             rep = UiReporter(self, src)
             cancel = src.cancel_event
             opts = self._engine_opts(cancel)
+            safe = self._safe_overwrite()
             s, d = src.conn, dst.conn
             dest_dir = dst.remote_path
             src.job_id = None
@@ -2767,7 +2975,7 @@ class App(*_BASES):
                     self.post(lambda: self._finish_batch('Download', r1, dl, tmp), src)
                     return
                 up = core.Uploader(lambda: core.make_remote(d), rep, cancel, host_desc=(d.host, d.port, d.protocol),
-                                   **opts)
+                                   safe_overwrite=safe, **opts)
                 r2 = up.run([os.path.join(tmp, n) for n in sorted(os.listdir(tmp))], dest_dir)
 
                 def fin():
@@ -3233,8 +3441,8 @@ class App(*_BASES):
             m.add_separator()
             if one and os.path.isfile(one):
                 m.add_command(label='  Open', command=lambda: self._local_open_file(one, 'windows'))
-                m.add_command(label='  Edit', command=lambda: self._local_open_file(one, self.settings.get('editor', '')))
-                m.add_command(label='  Open with…', command=lambda: self._safe(mt.open_with_dialog, one))
+                m.add_command(label='  Edit', command=lambda: self.edit_local(one))
+                m.add_command(label='  Open with…', command=lambda: self.edit_local(one, force_ask=True))
             elif one:
                 m.add_command(label='  Open folder', command=lambda: self.local_go(one))
             m.add_command(label='  Show in Explorer', command=lambda: self._safe(mt.show_in_folder, sel[0]))
@@ -3271,8 +3479,7 @@ class App(*_BASES):
             m.add_separator()
             if one and not one.is_dir:
                 m.add_command(label='  Edit in place', accelerator='Enter', command=lambda: self.edit_selected(one.name))
-                m.add_command(label='  Open with…',
-                              command=lambda: self.edit_remote_path(paths[0], opener=mt.open_with_dialog))
+                m.add_command(label='  Open with…', command=lambda: self.edit_selected(one.name, force_ask=True))
                 m.add_command(label='  Preview', accelerator='Space', command=self.preview_selected)
                 m.add_command(label='  Follow live (log viewer)…', command=lambda: self.follow_log(paths[0]))
             elif one:
@@ -3306,6 +3513,11 @@ class App(*_BASES):
 
     def _local_open_file(self, path: str, editor: str):
         self._safe(mt.default_opener, path, editor)
+
+    def edit_local(self, path: str, force_ask: bool = False):
+        cmd = self.choose_program(path, force_ask)
+        if cmd is not None:
+            self._safe(self.opener_for(cmd, path), path)
 
     def _upload_to_tab(self, paths, tab):
         with self.using(tab):
@@ -3361,11 +3573,31 @@ class App(*_BASES):
                           details=names[:30], icon='danger')
         if not ans:
             return
-        try:
-            mt.recycle(paths)
-        except OSError as e:
-            self.toast('Could not delete', str(e), 'error')
-        self.local_refresh()
+        if getattr(self, '_local_deleting', False):
+            self.toast('Still deleting', 'The last delete on this PC is still running.', 'info')
+            return
+        # In the background: Windows moves a big folder to the Recycle Bin file by file, which
+        # froze the window until it was done. Windows shows its own progress window meanwhile.
+        self._local_deleting = True
+        self.transfers.log(f'Deleting {len(paths)} item(s) from this PC …')
+        sess = self.sess
+
+        def work():
+            err = None
+            try:
+                mt.recycle(paths)
+            except OSError as e:
+                err = e
+
+            def done():
+                self._local_deleting = False
+                if err is not None:
+                    self.toast('Could not delete', str(err), 'error')
+                else:
+                    self.transfers.log(f'Deleted {len(paths)} item(s) from this PC.')
+                self.local_refresh()
+            self.post(done, sess)
+        threading.Thread(target=work, daemon=True, name='maddrop-local-delete').start()
 
     # -- permissions -------------------------------------------------------------------------
     def permissions_dialog(self, ents):
@@ -4226,32 +4458,75 @@ class BackupForm(Dialog):
 ADOPTED = ''
 
 
-def _adopt_old_data():
-    """First start of MadDrop next to no saved sites: look for a ModDrop profiles file nearby
-    (the folder above, Downloads, Desktop, Documents - and one folder down in each) and copy it in."""
-    global ADOPTED
-    home = core.app_dir()
-    want = home / core.PROFILE_FILE_NAME
-    if want.exists():
-        return
-    bases = [home.parent, Path.home() / 'Downloads', Path.home() / 'Desktop', Path.home() / 'Documents']
-    cands = []
-    for b in bases:
+SEARCH_DEPTH = 3          # folders below each place searched for earlier saved data
+SEARCH_LIMIT = 20000      # folders looked at, at most (first start only - keeps it quick)
+
+
+def _find_old_data(home: Path, data: Path) -> Optional[Path]:
+    """The folder holding the most recently used sites file of an earlier MadDrop / ModDrop:
+    this program's folder and the ones around it, then Downloads, Desktop and Documents (also
+    under OneDrive), up to SEARCH_DEPTH folders down - unzipped versions sit in folders like
+    Downloads\\MadDrop-v3-source\\MadDrop."""
+    up = Path.home()
+    places = [home, home.parent, home.parent.parent]
+    for name in ('Downloads', 'Desktop', 'Documents'):
+        places += [up / name, up / 'OneDrive' / name]
+    found, seen, budget = [], set(), [SEARCH_LIMIT]
+
+    def walk(d: Path, depth: int):
+        if budget[0] <= 0 or depth < 0:
+            return
         try:
-            cands.append(b / core.PROFILE_FILE_NAME)
-            cands += sorted(b.glob('*/' + core.PROFILE_FILE_NAME))
+            key = d.resolve()
         except OSError:
-            continue
-    found = [c for c in cands if c.is_file() and c.parent != home]
-    if not found:
+            return
+        if key in seen or key == data.resolve():
+            return
+        seen.add(key)
+        budget[0] -= 1
+        f = d / core.PROFILE_FILE_NAME
+        try:
+            if f.is_file():
+                found.append(f)
+            subs = [e for e in os.scandir(d) if e.is_dir(follow_symlinks=False) and not e.name.startswith('.')]
+        except OSError:
+            return
+        for e in subs:
+            walk(Path(e.path), depth - 1)
+    for p in places:
+        walk(p, SEARCH_DEPTH)
+
+    def has_sites(f: Path) -> bool:
+        try:
+            with open(f, encoding='utf-8') as fh:
+                return bool((json.load(fh) or {}).get('profiles'))
+        except (OSError, ValueError, AttributeError):
+            return False
+    good = [f for f in found if has_sites(f)] or found
+    if not good:
+        return None
+    return max(good, key=lambda f: f.stat().st_mtime).parent
+
+
+def _adopt_old_data(home: Optional[Path] = None, data: Optional[Path] = None):
+    """First start with nothing in data_dir(): copy in the saved sites, passwords, settings,
+    unfinished transfers and trusted servers of the most recently used earlier copy, so a new
+    version (or a fresh unzip) starts with everything already there. Passwords come along too:
+    they are encrypted for the Windows account, not for a folder."""
+    global ADOPTED
+    home = home or core.app_dir()
+    data = data or core.data_dir()
+    if (data / core.PROFILE_FILE_NAME).exists():
         return
-    src = max(found, key=lambda c: c.stat().st_mtime)
+    src = _find_old_data(home, data)
+    if src is None:
+        return
     import shutil
     try:
         for name in (core.PROFILE_FILE_NAME, mt.QUEUE_FILE_NAME, core.KNOWN_HOSTS_FILE_NAME):
-            if (src.parent / name).is_file() and not (home / name).exists():
-                shutil.copy2(src.parent / name, home / name)
-        ADOPTED = str(src.parent)
+            if (src / name).is_file() and not (data / name).exists():
+                shutil.copy2(src / name, data / name)
+        ADOPTED = str(src)
     except OSError:
         pass
 

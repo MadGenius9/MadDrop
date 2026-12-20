@@ -35,7 +35,7 @@ class JobStore:
     file at the next start was interrupted (app closed, PC off, connection never came back)."""
 
     def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else core.app_dir() / QUEUE_FILE_NAME
+        self.path = Path(path) if path else core.data_dir() / QUEUE_FILE_NAME
         self.lock = threading.Lock()
         self.jobs = {}
         self._load()
@@ -102,12 +102,13 @@ class JobStore:
 
 def run_job(job: dict, make_remote: Callable[[], core.Remote], reporter: Optional[core.Reporter] = None,
             cancel: Optional[threading.Event] = None, workers: int = core.DEFAULT_WORKERS,
-            skip_junk: bool = True, host_desc=('', 0, ''), retries: int = 6, retry_delay: float = 1.0):
+            skip_junk: bool = True, host_desc=('', 0, ''), retries: int = 6, retry_delay: float = 1.0,
+            safe_overwrite: bool = False):
     """Run a stored job again. Files that are already complete are skipped; a half-sent upload or
     half-fetched '.part' is continued where it stopped. Returns the engine's Result / DownResult."""
     if job['kind'] == 'upload':
         eng = core.Uploader(make_remote, reporter, cancel, retries=retries, retry_delay=retry_delay,
-                            host_desc=host_desc, workers=workers, skip_junk=skip_junk)
+                            host_desc=host_desc, workers=workers, skip_junk=skip_junk, safe_overwrite=safe_overwrite)
         eng.resume = True
         return eng.run(list(job['items']), job['dest'])
     eng = core.Downloader(make_remote, reporter, cancel, retries=retries, retry_delay=retry_delay,
@@ -153,6 +154,74 @@ def find_editor() -> Optional[str]:
         if os.path.isfile(c):
             return c
     return 'notepad.exe'
+
+
+def installed_programs() -> List[Tuple[str, str]]:
+    """Programs to offer in MadDrop's "Open with" pop-up: (label, command). Text editors found on
+    this PC first, then Notepad (always there on Windows), then the Windows default program.
+    The command 'windows' means "whatever Windows uses for this file type"."""
+    out = []
+    if sys.platform == 'win32':
+        pf = [os.environ.get(k, '') for k in ('ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)')]
+        pf = [p for i, p in enumerate(pf) if p and p not in pf[:i]]
+        local = os.environ.get('LOCALAPPDATA', '')
+        cands = [
+            ('Notepad++', [os.path.join(p, 'Notepad++', 'notepad++.exe') for p in pf]),
+            ('Visual Studio Code', ([os.path.join(local, 'Programs', 'Microsoft VS Code', 'Code.exe')] if local else [])
+             + [os.path.join(p, 'Microsoft VS Code', 'Code.exe') for p in pf]),
+            ('Sublime Text', [os.path.join(p, d, 'sublime_text.exe') for p in pf
+                              for d in ('Sublime Text', 'Sublime Text 3', 'Sublime Text 4')]),
+            ('Notepad3', [os.path.join(p, 'Notepad3', 'Notepad3.exe') for p in pf]),
+        ]
+        for label, paths in cands:
+            hit = next((x for x in paths if os.path.isfile(x)), None)
+            if hit:
+                out.append((label, hit))
+        out.append(('Notepad', 'notepad.exe'))
+        out.append(('Windows default program', 'windows'))
+    else:
+        for label, exe in (('gedit', 'gedit'), ('Kate', 'kate'), ('Visual Studio Code', 'code'),
+                           ('Mousepad', 'mousepad'), ('nano (terminal)', 'nano')):
+            hit = shutil.which(exe)
+            if hit:
+                out.append((label, hit))
+        out.append(('Default program', 'windows'))
+    return out
+
+
+def program_label(cmd: str) -> str:
+    for label, c in installed_programs():
+        if c == cmd:
+            return label
+    return os.path.splitext(os.path.basename(cmd))[0] or cmd
+
+
+def program_ok(cmd: str) -> bool:
+    """Can this remembered program still be started?"""
+    if cmd in ('windows', 'notepad.exe'):
+        return True
+    return bool(cmd) and (os.path.isfile(cmd) or shutil.which(cmd) is not None)
+
+
+def launch(cmd: str, path: str):
+    """Open `path` with `cmd` (a program path, 'notepad.exe', or 'windows' for the file type's own
+    program). Raises OSError with a plain message if it cannot be started."""
+    if cmd == 'windows':
+        if sys.platform == 'win32':
+            try:
+                os.startfile(path)
+            except OSError as e:
+                raise OSError('Windows has no program set for this kind of file. Pick a program instead '
+                              '(Notepad works for any text file).') from e
+        else:
+            subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    try:
+        subprocess.Popen([cmd, path])
+    except OSError as e:
+        raise OSError(f'Could not start {program_label(cmd)} ({e.strerror or e}). '
+                      f'Is it still installed? Pick another program.') from e
 
 
 def open_with_dialog(path: str):
@@ -278,9 +347,10 @@ class EditManager:
         with self.lock:
             self.sessions[key] = s
         self._ensure_thread()
-        self.notify('opened', s, f'Editing {posixpath.basename(remote_path)} - saves go back to the server automatically.')
-        if open_now:
-            self._open(s, opener)
+        # "opened" only once the program really started (else the error says why it did not)
+        if not open_now or self._open(s, opener):
+            self.notify('opened', s, f'Editing {posixpath.basename(remote_path)} - saves go back to the server '
+                                     f'automatically.')
         return s
 
     def stop(self, key: str, delete_local: bool = True):
@@ -313,11 +383,13 @@ class EditManager:
         except OSError:
             return 0, -1
 
-    def _open(self, s: EditSession, opener: Optional[Callable[[str], None]] = None):
+    def _open(self, s: EditSession, opener: Optional[Callable[[str], None]] = None) -> bool:
         try:
             (opener or self.opener)(s.local)
+            return True
         except Exception as e:
             self.notify('error', s, f'Could not open the editor: {e}')
+            return False
 
     def _ensure_thread(self):
         if self._thread is None or not self._thread.is_alive():
@@ -591,9 +663,10 @@ def recycle(paths: List[str]):
         _fields_ = [('hwnd', wintypes.HWND), ('wFunc', wintypes.UINT), ('pFrom', wintypes.LPCWSTR),
                     ('pTo', wintypes.LPCWSTR), ('fFlags', ctypes.c_uint16), ('fAnyOperationsAborted', wintypes.BOOL),
                     ('hNameMappings', ctypes.c_void_p), ('lpszProgressTitle', wintypes.LPCWSTR)]
-    fo_delete, fof_allowundo, fof_noconfirmation, fof_silent, fof_noerrorui = 3, 0x40, 0x10, 0x4, 0x400
+    fo_delete, fof_allowundo, fof_noconfirmation, fof_noerrorui = 3, 0x40, 0x10, 0x400
+    # no FOF_SILENT: for a big folder Windows shows its own progress window (with Cancel)
     op = SHFILEOPSTRUCTW(None, fo_delete, '\0'.join(paths) + '\0', None,
-                         fof_allowundo | fof_noconfirmation | fof_silent | fof_noerrorui, False, None, None)
+                         fof_allowundo | fof_noconfirmation | fof_noerrorui, False, None, None)
     rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if rc or op.fAnyOperationsAborted:
         raise OSError(f'Windows could not move it to the Recycle Bin (code {rc}). Is a file still open somewhere?')

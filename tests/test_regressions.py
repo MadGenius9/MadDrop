@@ -8,6 +8,7 @@ date, sync compare catches same-size edits, a failed listing is not taken as an 
 and one failed date-set doesn't switch dates off for the rest of the job."""
 import errno
 import ftplib
+import json
 import os
 import shutil
 import sys
@@ -22,6 +23,9 @@ from pyftpdlib.servers import ThreadedFTPServer     # noqa: E402
 
 import mod_core as core                             # noqa: E402
 import mod_sync as sy                               # noqa: E402
+import mad_backup as mb                             # noqa: E402
+import mod_sites                                    # noqa: E402
+from pathlib import Path                            # noqa: E402
 
 results = []
 
@@ -38,7 +42,7 @@ auth = DummyAuthorizer()
 auth.add_user('u', 'p', ROOT, perm='elradfmwMT')
 handler = type('H', (FTPHandler,), {})
 handler.authorizer = auth
-handler.passive_ports = range(32000, 32200)
+handler.passive_ports = range(32000, 32900)
 srv = ThreadedFTPServer(('127.0.0.1', 0), handler)
 PORT = srv.socket.getsockname()[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -201,6 +205,8 @@ check('listing: a refused LIST (5xx) is empty', up._listing(C(FlakyRemote(ftplib
 
 # ------------------------------------------------------------- 6. one failed MFMT
 class MfmtOnce(core.FtpRemote):
+    """The date of one file can't be set (a one-off "451 busy" reply to the pipelined MFMT, or a
+    dropped link on the classic path); the next files must still get theirs."""
     failed = []
 
     def set_mtime(self, path, mtime):
@@ -208,6 +214,13 @@ class MfmtOnce(core.FtpRemote):
             MfmtOnce.failed.append(path)
             raise ConnectionResetError('link dropped')
         super().set_mtime(path, mtime)
+
+    def set_mtime_later(self, path, mtime, on_error):
+        if not MfmtOnce.failed:
+            MfmtOnce.failed.append(path)
+            on_error(ftplib.error_temp('451 File busy.'))
+            return True
+        return super().set_mtime_later(path, mtime, on_error)
 
 
 pc6 = os.path.join(D, 'pc6', 'Dates')
@@ -217,6 +230,752 @@ up = core.Uploader(lambda: MfmtOnce(S), Logs(), retry_delay=0.1, workers=1)
 up.run([pc6], '/')
 dated = [i for i in range(4) if int(os.path.getmtime(srv_path('Dates', f'd{i}.xml'))) == 1_600_000_000 + i]
 check('one failed date-set does not switch dates off for the rest', len(dated) == 3, dated)
+
+# ------------------------------------------------------------- 7. FTP round trips
+cmds = []
+_orig_putline = core._FtpLog.putline
+
+
+def _count_putline(self, line):
+    cmds.append(line.split(' ', 1)[0].upper())
+    return _orig_putline(self, line)
+
+
+core._FtpLog.putline = _count_putline
+pc7 = os.path.join(D, 'pc7', 'Trips')
+for i in range(12):
+    put(os.path.join(pc7, f'sub{i % 3}', f't{i}.xml'), b'<t/>' * (i + 1), 1_600_000_000 + i)
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=2).run([pc7], '/')
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=2, conflict_mode='ask',
+              on_conflict=lambda c: ('overwrite', True)).run([pc7], '/')
+check('listings stay in binary mode (no TYPE A / TYPE I flip per folder)', cmds.count('TYPE') <= 2,
+      cmds.count('TYPE'))
+check('existing folders are found in the listing, not re-made (ask mode)', 'MKD' not in cmds, cmds.count('MKD'))
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=2).run([pc7], '/')
+check('overwrite mode: one MKD per existing folder', cmds.count('MKD') == 4, cmds.count('MKD'))
+r = core.make_remote(S)
+r.connect()
+cmds.clear()
+n = core.delete_tree(r, '/Trips')
+r.close()
+check('delete: one DELE per file, no SIZE/MDTM/CWD probing',
+      n == 16 and cmds.count('DELE') == 12 and 'SIZE' not in cmds and 'MDTM' not in cmds, (n, cmds.count('CWD')))
+
+
+class Vsftpd(core.FtpRemote):
+    """Answers MKD of an existing folder with a bare 550, like vsftpd."""
+    def connect(self):
+        super().connect()
+        real = self.ftp.voidcmd
+
+        def voidcmd(cmd):
+            if cmd.upper().startswith('MKD '):
+                try:
+                    return real(cmd)
+                except ftplib.error_perm:
+                    raise ftplib.error_perm('550 Create directory operation failed.')
+            return real(cmd)
+        self.ftp.voidcmd = voidcmd
+
+
+os.makedirs(srv_path('Vs', 'old'), exist_ok=True)
+v = Vsftpd(S)
+v.connect()
+cmds.clear()
+made = v.mkdir('/Vs/old')
+check('vsftpd-style bare 550 on an existing folder: MKD + one CWD', made is False and cmds == ['MKD', 'CWD'], cmds)
+v.close()
+core._FtpLog.putline = _orig_putline
+
+
+# ------------------------------------------------------------- 8. a session that loses its login
+class LosesLogin(core.FtpRemote):
+    hit = []
+
+    def upload(self, *a, **k):
+        if not LosesLogin.hit:
+            LosesLogin.hit.append(1)
+            raise ftplib.error_perm('530 Log in with USER and PASS first.')
+        return super().upload(*a, **k)
+
+
+pc8 = os.path.join(D, 'pc8', 'Relogin')
+for i in range(3):
+    put(os.path.join(pc8, f'r{i}.xml'), b'r' * (i + 1))
+res = core.Uploader(lambda: LosesLogin(S), Logs(), retry_delay=0.1, workers=1).run([pc8], '/')
+check('530 on a logged-in connection reconnects and carries on (not fatal)',
+      LosesLogin.hit and not res.failed and len(res.uploaded) == 3, res.summary())
+bad = core.ConnectionSettings('FTP', '127.0.0.1', S.port, 'u', 'wrong-password')
+try:
+    core.Uploader(lambda: core.make_remote(bad), Logs(), retry_delay=0.1, workers=1).run([pc8], '/')
+    check('a wrong password still stops at once', False)
+except ftplib.error_perm as e:
+    check('a wrong password still stops at once', str(e).startswith('530'), str(e))
+
+# ------------------------------------------------------------- 9. names that are not UTF-8
+import socket          # noqa: E402
+import socketserver    # noqa: E402
+
+RAW = {b'/Mods/ok.xml': b'ok', b'/Mods/Caf\xe9.xml': b'latin-1 name', '/Mods/Привет.xml'.encode(): b'utf-8 name'}
+SEEN = []
+
+
+class RawFtp(socketserver.StreamRequestHandler):
+    """A tiny FTP server that sends names as the raw bytes on its disk (like vsftpd)."""
+    def reply(self, line):
+        self.wfile.write(line + b'\r\n')
+
+    def data(self):
+        conn, _ = self.pasv.accept()
+        self.pasv.close()
+        return conn
+
+    def handle(self):
+        mlsd = self.server.mlsd
+        self.reply(b'220 raw')
+        for line in self.rfile:
+            cmd, _, arg = line.rstrip(b'\r\n').partition(b' ')
+            cmd = cmd.upper()
+            SEEN.append(line)
+            if cmd == b'USER':
+                self.reply(b'331 pass')
+            elif cmd == b'PASS':
+                self.reply(b'230 in')
+            elif cmd == b'FEAT':
+                self.reply(b'211-x\r\n MDTM\r\n SIZE\r\n' + (b' MLST type*;size*;modify*;\r\n' if mlsd else b'') + b'211 end')
+            elif cmd in (b'OPTS', b'TYPE'):
+                self.reply(b'200 ok')
+            elif cmd == b'PWD':
+                self.reply(b'257 "/"')
+            elif cmd == b'CWD':
+                self.reply(b'250 ok' if arg in (b'/', b'/Mods') else b'550 no')
+            elif cmd == b'PASV':
+                self.pasv = socket.socket()
+                self.pasv.bind(('127.0.0.1', 0))
+                self.pasv.listen(1)
+                port = self.pasv.getsockname()[1]
+                self.reply(b'227 ok (127,0,0,1,%d,%d)' % (port >> 8, port & 255))
+            elif cmd in (b'MLSD', b'LIST'):
+                self.reply(b'150 here')
+                conn = self.data()
+                for path, body in RAW.items():
+                    name = path.rsplit(b'/', 1)[1]
+                    if cmd == b'MLSD':
+                        conn.sendall(b'type=file;size=%d;modify=20260101000000; %s\r\n' % (len(body), name))
+                    else:
+                        conn.sendall(b'-rw-r--r--   1 u g %8d Jan  1  2026 %s\r\n' % (len(body), name))
+                conn.close()
+                self.reply(b'226 done')
+            elif cmd == b'RETR':
+                if arg not in RAW:
+                    self.pasv.close()
+                    self.reply(b'550 no such file')
+                    continue
+                self.reply(b'150 here')
+                conn = self.data()
+                conn.sendall(RAW[arg])
+                conn.close()
+                self.reply(b'226 done')
+            elif cmd == b'QUIT':
+                self.reply(b'221 bye')
+                return
+            else:
+                self.reply(b'502 no')
+
+
+for mlsd in (True, False):
+    raw = socketserver.ThreadingTCPServer(('127.0.0.1', 0), RawFtp)
+    raw.daemon_threads = True
+    raw.mlsd = mlsd
+    threading.Thread(target=raw.serve_forever, daemon=True).start()
+    RS = core.ConnectionSettings('FTP', '127.0.0.1', raw.server_address[1], 'u', 'p')
+    kind = 'MLSD' if mlsd else 'LIST'
+    r = core.make_remote(RS)
+    r.connect()
+    try:
+        names = sorted(e.name for e in r.listdir('/Mods'))
+        check(f'{kind}: a listing with a non-UTF-8 name works and keeps the UTF-8 ones', len(names) == 3 and
+              'Привет.xml' in names, names)
+        latin = next(n for n in names if n.startswith('Caf'))
+        check(f'{kind}: that file can still be fetched (its exact bytes go back to the server)',
+              r.read_range('/Mods/' + latin, 0, 100) == b'latin-1 name')
+        check(f'{kind}: the connection is fine afterwards', r.read_range('/Mods/ok.xml', 0, 10) == b'ok')
+    except Exception as e:
+        check(f'{kind}: non-UTF-8 names', False, repr(e))
+    r.close()
+    dl8 = os.path.join(D, 'dl8_' + kind)
+    res = core.Downloader(lambda: core.make_remote(RS), Logs(), retry_delay=0.1, workers=1).run(
+        [('/Mods', True, 0, None)], dl8)
+    got = sorted(os.listdir(os.path.join(dl8, 'Mods')))
+    check(f'{kind}: download saves it with a readable name (Caf\xe9.xml)',
+          not res.failed and 'Caf\xe9.xml' in got and read(os.path.join(dl8, 'Mods', 'Caf\xe9.xml')) == b'latin-1 name',
+          (got, res.failed))
+    raw.shutdown()
+    raw.server_close()
+
+# ------------------------------------------------------------- 10. a refused extra connection
+class SlowRefused(core.FtpRemote):
+    def connect(self):
+        time.sleep(0.5)
+        raise socket.timeout('timed out')
+
+
+made = []
+
+
+def factory():
+    made.append(1)
+    return core.make_remote(S) if len(made) == 1 else SlowRefused(S)
+
+
+pc10 = os.path.join(D, 'pc10', 'Race')
+for i in range(2):
+    put(os.path.join(pc10, f'race{i}.xml'), b'r' * (i + 1))
+rep10 = Logs()
+# single files (no folder task first in the queue): connection 2 takes one, fails after 0.5 s and
+# puts it back - by then connection 1 has finished the other one
+res = core.Uploader(factory, rep10, retry_delay=0.1, retries=0, workers=2).run(
+    [os.path.join(pc10, 'race0.xml'), os.path.join(pc10, 'race1.xml')], '/Race')
+check('a file put back by a connection that could not open is still uploaded',
+      sorted(res.uploaded) == ['race0.xml', 'race1.xml'] and not res.failed, (res.uploaded, res.failed))
+
+
+# safety net: a task nobody can take is reported, never silently dropped
+eng = core.Uploader(lambda: core.make_remote(S), Logs(), workers=1)
+eng._reset()
+eng._made = set()
+eng._plan = core.Plan()
+eng.remote_base = '/'
+r10 = core.Result()
+eng.res = r10
+eng.q.append(core.FileTask(os.path.join(pc10, 'race0.xml'), '/Race/race0.xml', 1, 0, 'Race/race0.xml'))
+eng.stop = True          # workers stop at once, the task stays queued
+eng.scan_finished = True
+eng._execute(None, r10)
+check('a task left in the queue at the end is reported as failed, not dropped',
+      [f[0] for f in r10.failed] == ['Race/race0.xml'], r10.failed)
+
+# ------------------------------------------------------------- 11. scheduled backups
+bdir = os.path.join(D, 'backups')
+job = mb.new_job('srv', 'site', '/Live', bdir)
+job['keep'] = 2
+put(srv_path('Live', 'cfg.xml'), b'cfg')
+put(srv_path('Live', 'logs', 'rotated.log'), b'old log')
+os.makedirs(bdir, exist_ok=True)
+for stamp in ('2026-01-01_0300', '2026-01-02_0300'):
+    put(os.path.join(bdir, f'srv_{stamp}', 'cfg.xml'), b'good')
+# a run that died half-way (PC asleep) - an hour ago, and one from two days ago
+os.makedirs(os.path.join(bdir, 'srv_2026-01-03_0300.partial'))
+os.makedirs(os.path.join(bdir, 'srv_2025-12-30_0300.partial'))
+os.utime(os.path.join(bdir, 'srv_2025-12-30_0300.partial'), (time.time() - 3 * 86400,) * 2)
+check('backups: a .partial folder is not counted as a snapshot',
+      [p.name for p in mb.snapshots(job)] == ['srv_2026-01-01_0300', 'srv_2026-01-02_0300'])
+
+
+class Rotating(core.FtpRemote):
+    """The server rotates its log while the backup runs: listed, then gone before RETR."""
+    def download(self, remote, local, *a, **k):
+        if remote.endswith('rotated.log') and os.path.exists(srv_path('Live', 'logs', 'rotated.log')):
+            os.remove(srv_path('Live', 'logs', 'rotated.log'))
+        return super().download(remote, local, *a, **k)
+
+
+real_make = core.make_remote
+core.make_remote = lambda s: Rotating(s) if s.protocol == 'FTP' else real_make(s)
+try:
+    ok, msg = mb.run_backup(job, S, Logs(), workers=2)
+finally:
+    core.make_remote = real_make
+names = sorted(os.listdir(bdir))
+check('backups: a file deleted on the server mid-backup does not throw the backup away',
+      ok and 'deleted on the server' in msg, msg)
+newest = [n for n in names if not n.endswith('.partial')][-1]
+check('backups: the finished snapshot has its real name and the files',
+      read(os.path.join(bdir, newest, 'Live', 'cfg.xml')) == b'cfg', names)
+check('backups: keep=2 counts only finished snapshots', len([n for n in names if not n.endswith('.partial')]) == 2,
+      names)
+check('backups: a stale .partial (2 days) is cleaned up, a recent one (maybe still running) is not',
+      'srv_2025-12-30_0300.partial' not in names and 'srv_2026-01-03_0300.partial' in names, names)
+
+
+class Denied(core.FtpRemote):
+    def download(self, remote, local, *a, **k):
+        if remote.endswith('cfg.xml'):
+            raise ftplib.error_perm('550 Permission denied.')
+        return super().download(remote, local, *a, **k)
+
+
+before = sorted(os.listdir(bdir))
+core.make_remote = lambda s: Denied(s) if s.protocol == 'FTP' else real_make(s)
+try:
+    ok, msg = mb.run_backup(job, S, Logs(), workers=2)
+finally:
+    core.make_remote = real_make
+check('backups: a real failure still discards the incomplete copy, leaving nothing behind',
+      not ok and sorted(os.listdir(bdir)) == before, (msg, sorted(os.listdir(bdir))))
+
+spath = Path(D) / 'settings.json'
+st = mod_sites.SiteStore(spath)
+st.data.setdefault('settings', {})['backups'] = [dict(job)]
+st.save()
+other = mod_sites.SiteStore(spath)            # the window, while the backup runs
+other.data['profiles']['New site'] = {'host': 'example'}
+other.save()
+mb._record_result(job, True, 'all good', spath)
+after = mod_sites.SiteStore(spath).data
+check('backups: saving the result keeps a site added in the window meanwhile',
+      'New site' in after['profiles'] and after['settings']['backups'][0]['last_result'] == 'OK: all good',
+      list(after['profiles']))
+
+# ------------------------------------------------------------- 12. safe overwrite (setting)
+big12 = os.urandom(3_000_000)
+pc12 = os.path.join(D, 'pc12', 'Safe')
+put(os.path.join(pc12, 'serverconfig.xml'), big12, 1_600_000_000)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+core._FtpLog.putline = _count_putline
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=1).run([pc12], '/')
+check('safe overwrite off (default): no rename steps', 'RNFR' not in cmds and read(srv_path('Safe', 'serverconfig.xml')) == big12)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+cmds.clear()
+core.Uploader(lambda: core.make_remote(S), Logs(), workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite on: the new file replaces the old one, no temporary file left',
+      read(srv_path('Safe', 'serverconfig.xml')) == big12 and os.listdir(srv_path('Safe')) == ['serverconfig.xml']
+      and cmds.count('RNFR') == 1, os.listdir(srv_path('Safe')))
+check('safe overwrite on: the file keeps its date',
+      int(os.path.getmtime(srv_path('Safe', 'serverconfig.xml'))) == 1_600_000_000)
+core._FtpLog.putline = _orig_putline
+
+# cancel half-way through: the old file must still be there, whole
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+cancel12 = threading.Event()
+
+
+class CancelHalfway(core.Reporter):
+    def file_progress(self, name, done, total):
+        if 0 < done < total and done > total // 3:
+            cancel12.set()
+
+
+core.Uploader(lambda: core.make_remote(S), CancelHalfway(), cancel12, workers=1, safe_overwrite=True).run([pc12], '/')
+time.sleep(0.5)
+check('safe overwrite: a cancel half-way leaves the old file untouched and no temporary file',
+      cancel12.is_set() and read(srv_path('Safe', 'serverconfig.xml')) == b'OLD CONFIG'
+      and os.listdir(srv_path('Safe')) == ['serverconfig.xml'], os.listdir(srv_path('Safe')))
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+cancel12.clear()
+core.Uploader(lambda: core.make_remote(S), CancelHalfway(), cancel12, workers=1).run([pc12], '/')
+time.sleep(0.5)
+check('(without it, the same cancel leaves the server with no config at all)',
+      not os.path.exists(srv_path('Safe', 'serverconfig.xml')) or read(srv_path('Safe', 'serverconfig.xml')) != b'OLD CONFIG')
+
+
+class NoRenameOver(core.FtpRemote):
+    """Like IIS / FileZilla Server: RNTO onto an existing file is refused."""
+    def rename(self, old, new):
+        if os.path.exists(srv_path(*new.strip('/').split('/'))):
+            raise ftplib.error_perm('553 File exists.')
+        return super().rename(old, new)
+
+
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+res = core.Uploader(lambda: NoRenameOver(S), Logs(), workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite works on servers that refuse to rename over a file',
+      not res.failed and read(srv_path('Safe', 'serverconfig.xml')) == big12
+      and os.listdir(srv_path('Safe')) == ['serverconfig.xml'], (res.failed, os.listdir(srv_path('Safe'))))
+
+# ------------------------------------------------------------- 13. safe overwrite: the swap itself fails
+class SwapDrops(NoRenameOver):
+    """Refuses rename over a file (like IIS), and the connection dies right when the finished
+    temporary file is being moved into place. Nothing else works on this connection after that."""
+    dead = False
+    drops = []
+
+    def connect(self):
+        self.dead = False          # a reconnect gets a working connection again
+        return super().connect()
+
+    def rename(self, old, new):
+        if self.dead:
+            raise ConnectionResetError('connection lost')
+        if old.endswith(core.SAFE_SUFFIX) and not os.path.exists(srv_path(*new.strip('/').split('/'))) \
+                and len(SwapDrops.drops) < SwapDrops.limit:
+            SwapDrops.drops.append(new)
+            self.dead = True
+            raise ConnectionResetError('connection lost')
+        return super().rename(old, new)
+
+    def remove(self, path):
+        if self.dead:
+            raise ConnectionResetError('connection lost')
+        return super().remove(path)
+
+
+def safe_dir():
+    return sorted(os.listdir(srv_path('Safe')))
+
+
+for limit, retries, label in ((1, 0, 'no retries left'), (1, 3, 'with retries')):
+    SwapDrops.drops, SwapDrops.limit = [], limit
+    shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+    put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+    res = core.Uploader(lambda: SwapDrops(S), Logs(), retry_delay=0.1, retries=retries, workers=1,
+                        safe_overwrite=True).run([pc12], '/')
+    cur = read(srv_path('Safe', 'serverconfig.xml')) if os.path.exists(srv_path('Safe', 'serverconfig.xml')) else None
+    if retries == 0:
+        check(f'safe overwrite, swap interrupted ({label}): the old file is still there under its own name',
+              SwapDrops.drops and cur == b'OLD CONFIG' and res.failed, (cur and cur[:12], safe_dir()))
+    else:
+        check(f'safe overwrite, swap interrupted ({label}): the new file ends up in place',
+              SwapDrops.drops and cur == big12 and not res.failed, (cur and cur[:12], safe_dir()))
+    check(f'safe overwrite, swap interrupted ({label}): no leftover backup copy',
+          not any(n.endswith('.maddrop-old') for n in safe_dir()), safe_dir())
+
+
+
+class SwapRefusedOnce(NoRenameOver):
+    """The move into place is refused once (550), the connection stays fine."""
+    hits = []
+
+    def rename(self, old, new):
+        if old.endswith(core.SAFE_SUFFIX) and not SwapRefusedOnce.hits \
+                and not os.path.exists(srv_path(*new.strip('/').split('/'))):
+            SwapRefusedOnce.hits.append(new)
+            raise ftplib.error_perm('550 Rename failed.')
+        return super().rename(old, new)
+
+
+shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+logs13 = Logs()
+res = core.Uploader(lambda: SwapRefusedOnce(S), logs13, retries=0, workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite, move into place refused: the old file is put straight back',
+      SwapRefusedOnce.hits and read(srv_path('Safe', 'serverconfig.xml')) == b'OLD CONFIG' and res.failed
+      and not any(n.endswith('.maddrop-old') for n in safe_dir()), safe_dir())
+
+# Cancel exactly while the swap is under way (old file set aside, connection cut)
+cancel13 = threading.Event()
+
+
+class SwapCancelled(SwapDrops):
+    def rename(self, old, new):
+        if old.endswith(core.SAFE_SUFFIX) and not os.path.exists(srv_path(*new.strip('/').split('/'))):
+            cancel13.set()
+            self.dead = True
+            raise ConnectionResetError('connection cut by Cancel')
+        return super().rename(old, new)
+
+
+SwapDrops.drops, SwapDrops.limit = [], 0
+shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+res = core.Uploader(lambda: SwapCancelled(S), Logs(), cancel13, retries=3, retry_delay=0.1, workers=1,
+                    safe_overwrite=True).run([pc12], '/')
+time.sleep(0.5)
+check('safe overwrite, Cancel during the swap: the old file is back under its name',
+      res.cancelled and read(srv_path('Safe', 'serverconfig.xml')) == b'OLD CONFIG'
+      and not any(n.endswith('.maddrop-old') for n in safe_dir()), safe_dir())
+
+# a backup copy left by an earlier crash is in the way
+shutil.rmtree(srv_path('Safe'), ignore_errors=True)
+put(srv_path('Safe', 'serverconfig.xml'), b'OLD CONFIG')
+put(srv_path('Safe', '.serverconfig.xml.maddrop-old'), b'EVEN OLDER')
+res = core.Uploader(lambda: NoRenameOver(S), Logs(), workers=1, safe_overwrite=True).run([pc12], '/')
+check('safe overwrite: a stale backup from an earlier crash does not block it',
+      not res.failed and read(srv_path('Safe', 'serverconfig.xml')) == big12 and safe_dir() == ['serverconfig.xml'],
+      (res.failed, safe_dir()))
+
+# ------------------------------------------------------------- 14. data survives new versions
+import types                 # noqa: E402
+import moddrop_gui as gui    # noqa: E402
+
+real_sys, real_app_dir = core.sys, core.app_dir
+win_appdata = os.path.join(D, 'AppData', 'Roaming')
+os.environ['APPDATA'] = win_appdata
+core.sys = types.SimpleNamespace(platform='win32')
+try:
+    check('data lives in %APPDATA%\\MadDrop on Windows', core.data_dir() == Path(win_appdata) / 'MadDrop')
+    port = Path(D) / 'usbstick'
+    port.mkdir()
+    (port / core.PORTABLE_MARKER).write_text('')
+    core.app_dir = lambda: port
+    check('portable.txt keeps data next to the app', core.data_dir() == port)
+finally:
+    core.sys, core.app_dir = real_sys, real_app_dir
+
+# a PC where v2 and v3 were unzipped in Downloads (info typed into v3 last), now v4 starts
+fake_home = Path(D) / 'home'
+dl_dir = fake_home / 'Downloads'
+for ver, sites, age in (('v2', {'Old': {'host': 'a'}}, 7200), ('v3', {'My server': {'host': 'b'}}, 60)):
+    f = dl_dir / f'MadDrop-{ver}-source' / 'MadDrop'
+    f.mkdir(parents=True)
+    (f / core.PROFILE_FILE_NAME).write_text(json.dumps({'profiles': sites, 'settings': {'conflict': 'skip'}}))
+    (f / core.KNOWN_HOSTS_FILE_NAME).write_text('{"sftp|b|22": {"fp": "x"}}')
+    for x in f.iterdir():
+        os.utime(x, (time.time() - age,) * 2)
+app_v4 = dl_dir / 'MadDrop-v4-source' / 'MadDrop'
+app_v4.mkdir(parents=True)
+data14 = Path(D) / 'appdata14'
+data14.mkdir()
+old_home = os.environ.get('HOME')
+os.environ['HOME'] = str(fake_home)
+try:
+    gui._adopt_old_data(app_v4, data14)
+    got14 = json.loads((data14 / core.PROFILE_FILE_NAME).read_text())
+    check('first start of a new version brings the latest saved sites and settings along',
+          got14['profiles'] == {'My server': {'host': 'b'}} and got14['settings']['conflict'] == 'skip', got14)
+    check('trusted servers come along too', (data14 / core.KNOWN_HOSTS_FILE_NAME).is_file())
+    # typed into v4 since; an older copy elsewhere must not replace it on the next start
+    (data14 / core.PROFILE_FILE_NAME).write_text(json.dumps({'profiles': {'Added in v4': {}}}))
+    gui._adopt_old_data(app_v4, data14)
+    check('later starts never overwrite what is already saved',
+          'Added in v4' in json.loads((data14 / core.PROFILE_FILE_NAME).read_text())['profiles'])
+finally:
+    if old_home is None:
+        os.environ.pop('HOME', None)
+    else:
+        os.environ['HOME'] = old_home
+
+# ------------------------------------------------------------- 15. Import from MadDrop…
+old_file = Path(D) / 'old_copy' / core.PROFILE_FILE_NAME
+old_file.parent.mkdir()
+old_file.write_text(json.dumps({
+    'profiles': {
+        'My server': {'protocol': 'FTP', 'host': 'Game.Example', 'port': 8821, 'username': 'chuck',
+                      'folder': 'Game servers', 'notes': 'mods in /Mods', 'password': 'hunter2'},
+        'Test box': {'protocol': 'SFTP', 'host': 'test.example', 'port': 22, 'username': 'me',
+                     'password_enc': 'fernet:not-readable-here'},
+        'Dupe': {'protocol': 'SFTP', 'host': 'already.example', 'port': 22, 'username': 'x', 'password': 'pw'}},
+    'folders': ['Game servers'],
+    'settings': {'bookmarks': {'FTP|game.example|8821|chuck': ['/Mods', '/Saves']},
+                 'backups': [{'id': 'b1', 'name': 'nightly', 'site': 'My server', 'remote': '/Saves',
+                              'local': 'C:/bk', 'windows_task': True}]}}))
+new_store = mod_sites.SiteStore(Path(D) / 'new_data' / core.PROFILE_FILE_NAME, backend='master')
+(Path(D) / 'new_data').mkdir()
+new_store.vault.set_master('pw')
+new_store.put_site('Mine already', {'protocol': 'SFTP', 'host': 'already.example', 'port': 22, 'username': 'x'})
+res15 = new_store.import_maddrop(old_file)
+again = mod_sites.SiteStore(new_store.path, backend='master')
+again.vault.unlock('pw')
+check('import: sites come across with folder and notes',
+      'My server' in again.data['profiles'] and again.data['profiles']['My server']['notes'] == 'mods in /Mods'
+      and 'Game servers' in again.data['folders'], sorted(again.data['profiles']))
+check('import: the saved password comes across (and is encrypted, not plain)',
+      again.password('My server') == 'hunter2' and 'password' not in again.data['profiles']['My server'])
+check('import: a password this PC cannot read is skipped with a note, the site still comes',
+      'Test box' in again.data['profiles'] and not again.has_password('Test box')
+      and any('Test box' in x and 'password' in x for x in res15.skipped), res15.skipped)
+check('import: a site you already have is not duplicated, but gets its missing password',
+      'Dupe' not in again.data['profiles'] and again.password('Mine already') == 'pw', sorted(again.data['profiles']))
+check('import: bookmarks and backup jobs come across (scheduled-task flag off until set up again)',
+      again.data['settings']['bookmarks']['FTP|game.example|8821|chuck'] == ['/Mods', '/Saves']
+      and again.data['settings']['backups'][0]['site'] == 'My server'
+      and again.data['settings']['backups'][0]['windows_task'] is False)
+again.import_maddrop(old_file)
+check('import: importing the same file twice adds nothing', sorted(mod_sites.SiteStore(new_store.path).data['profiles'])
+      == sorted(again.data['profiles']) and len(again.data['settings']['backups']) == 1)
+try:
+    bad = Path(D) / 'not_sites.json'
+    bad.write_text('{"hello": 1}')
+    again.import_maddrop(bad)
+    check('import: a file that is not a sites file is refused clearly', False)
+except ValueError as e:
+    check('import: a file that is not a sites file is refused clearly', 'sites file' in str(e), str(e))
+
+# ------------------------------------------------------------- 16. faster small files: pipelining
+pc16 = os.path.join(D, 'pc16', 'Fast')
+for i in range(12):
+    put(os.path.join(pc16, f'f{i}.xml'), b'x' * (100 + i), 1_600_000_000 + i)
+res = core.Uploader(lambda: core.make_remote(S), Logs(), workers=3).run([pc16], '/')
+dated = all(int(os.path.getmtime(srv_path('Fast', f'f{i}.xml'))) == 1_600_000_000 + i for i in range(12))
+check('pipelined dates: every file uploaded and keeps its date', not res.failed and dated, res.summary())
+
+# a server that wants the data connection BEFORE the command (answers 425 otherwise)
+strict_auth = DummyAuthorizer()
+strict_auth.add_user('u', 'p', ROOT, perm='elradfmwMT')
+
+
+class StrictOrder(FTPHandler):
+    refused = []
+
+    def ftp_STOR(self, file, mode='w'):
+        if self.data_channel is None:
+            StrictOrder.refused.append(file)
+            self._shutdown_connecting_dtp()
+            self.respond('425 Open the data connection first.')
+            return
+        return super().ftp_STOR(file, mode)
+
+
+strict = ThreadedFTPServer(('127.0.0.1', 0), type('HS', (StrictOrder,), {
+    'authorizer': strict_auth, 'passive_ports': range(32900, 33000)}))
+threading.Thread(target=strict.serve_forever, daemon=True).start()
+SS = core.ConnectionSettings('FTP', '127.0.0.1', strict.socket.getsockname()[1], 'u', 'p')
+shutil.rmtree(srv_path('Fast'), ignore_errors=True)
+rep16 = Logs()
+# which order each data connection was opened in (seen from MadDrop's side: the server's own view
+# races - a data connection already open may not be registered yet when the command arrives)
+orders = []
+_orig_open = core._FtpLog._open_data
+
+
+def _spy_open(self, cmd, rest=None):
+    orders.append(bool(self.passiveserver and self.early_cmd))
+    return _orig_open(self, cmd, rest)
+
+
+core._FtpLog._open_data = _spy_open
+res = core.Uploader(lambda: core.make_remote(SS), rep16, workers=3, retry_delay=0.1).run([pc16], '/')
+check('a server that wants the old order: MadDrop switches back and every file arrives',
+      not res.failed and len(os.listdir(srv_path('Fast'))) == 12, (res.summary(), len(StrictOrder.refused)))
+first_run_early = sum(orders)
+orders.clear()
+shutil.rmtree(srv_path('Fast'), ignore_errors=True)
+core.Uploader(lambda: core.make_remote(SS), Logs(), workers=3, retry_delay=0.1).run([pc16], '/')
+core._FtpLog._open_data = _orig_open
+check('... and remembers it for every connection to that server (no new-order attempts afterwards)',
+      ('127.0.0.1', SS.port) in core._EARLY_REFUSED and 0 < first_run_early <= 3 and not any(orders),
+      (first_run_early, sum(orders)))
+# (not close_all(): pyftpdlib servers share one IOLoop - it would stop the main test server too)
+
+
+class NoMfmt(FTPHandler):
+    def ftp_MFMT(self, path, timeval=''):
+        self.respond('502 MFMT not here.')
+
+
+nom = ThreadedFTPServer(('127.0.0.1', 0), type('HM', (NoMfmt,), {
+    'authorizer': strict_auth, 'passive_ports': range(33000, 33100)}))
+threading.Thread(target=nom.serve_forever, daemon=True).start()
+SM = core.ConnectionSettings('FTP', '127.0.0.1', nom.socket.getsockname()[1], 'u', 'p')
+shutil.rmtree(srv_path('Fast'), ignore_errors=True)
+rep16 = Logs()
+res = core.Uploader(lambda: core.make_remote(SM), rep16, workers=1).run([pc16], '/')
+said = [l for l in rep16.lines if 'cannot set file dates' in l]
+check('pipelined date refused (502): files still arrive, dates switched off once, said once',
+      not res.failed and len(os.listdir(srv_path('Fast'))) == 12 and len(said) == 1, (res.summary(), len(said)))
+# (not close_all(): pyftpdlib servers share one IOLoop - it would stop the main test server too)
+
+# ------------------------------------------------------------- 17. delete on several connections
+def make_tree(top, n=120):
+    for i in range(n):
+        put(srv_path(top, f'sub{i % 4}', f'deep{i % 3}', f'x{i}.xml'), b'x')
+    put(srv_path(top, 'top.xml'), b't')
+
+
+class DelRep(core.Reporter):
+    def __init__(self):
+        self.prog, self.conns = [], []
+
+    def delete_progress(self, done, total, scanning):
+        self.prog.append((done, total, scanning))
+
+    def connections(self, a, w):
+        self.conns.append(a)
+
+
+make_tree('Del')
+put(srv_path('Keep.xml'), b'k')
+dr = DelRep()
+res = core.delete_many(lambda: core.make_remote(S), [('/Del', True)], dr, workers=4)
+check('delete: a folder with nested folders is removed completely on several connections',
+      not os.path.exists(srv_path('Del')) and os.path.exists(srv_path('Keep.xml')) and not res.failed
+      and res.deleted == 121 + 1 + 4 + 12 and max(dr.conns) == 4, (res.summary(), max(dr.conns or [0])))
+check('delete: progress reaches all files', dr.prog and dr.prog[-1][:2] == (121, 121) and not dr.prog[-1][2],
+      dr.prog[-1:])
+
+# a server that allows only 2 logins at once
+seen = []
+
+
+def two_logins():
+    seen.append(1)
+    return core.make_remote(S) if len(seen) <= 2 else SlowRefused(S)
+
+
+make_tree('Del2', 40)
+res = core.delete_many(two_logins, [('/Del2', True), ('/Keep.xml', False)], DelRep(), workers=5)
+check('delete: refused extra logins just mean fewer connections',
+      not os.path.exists(srv_path('Del2')) and not os.path.exists(srv_path('Keep.xml')) and not res.failed,
+      res.summary())
+
+
+class DenyOne(core.FtpRemote):
+    def remove(self, path):
+        if path.endswith('x7.xml'):
+            raise ftplib.error_perm('550 Permission denied.')
+        return super().remove(path)
+
+
+make_tree('Del3', 40)
+res = core.delete_many(lambda: DenyOne(S), [('/Del3', True)], DelRep(), workers=3)
+left = [str(p.relative_to(srv_path('Del3'))) for p in Path(srv_path('Del3')).rglob('*')] \
+    if os.path.exists(srv_path('Del3')) else []
+check('delete: a file that cannot be deleted is reported; its folders stay, everything else goes',
+      [f for f, _ in res.failed] == ['/Del3/sub3/deep1/x7.xml'] and sorted(left) ==
+      ['sub3', 'sub3/deep1', 'sub3/deep1/x7.xml'], (res.failed, sorted(left)))
+
+make_tree('Del4', 200)
+cancel17 = threading.Event()
+removed17 = []
+
+
+class CancelAfter30(core.FtpRemote):
+    """Presses Cancel right after the 30th file is deleted (from inside the delete, so a fast
+    machine cannot finish everything before the Cancel lands)."""
+    def remove(self, path):
+        super().remove(path)
+        removed17.append(path)
+        if len(removed17) >= 30:
+            cancel17.set()
+
+
+res = core.delete_many(lambda: CancelAfter30(S), [('/Del4', True)], DelRep(), cancel17, workers=3)
+remaining = sum(1 for _ in Path(srv_path('Del4')).rglob('*.xml'))
+check('delete: Cancel stops it part-way, and says so', res.cancelled and 0 < remaining < 201, (res.summary(), remaining))
+
+# ------------------------------------------------------------- 18. scripts refused in binary mode
+class NoBinaryScripts(FTPHandler):
+    """Like some game hosts: .bat / .sh refused in binary mode ("550 Access denied"), accepted in
+    text mode (which is how FileZilla sends them)."""
+    refused = []
+
+    def ftp_STOR(self, file, mode='w'):
+        if file.lower().endswith(('.bat', '.sh')) and self._current_type == 'i':
+            NoBinaryScripts.refused.append(os.path.basename(file))
+            self._shutdown_connecting_dtp()
+            self.respond('550 %s: Access denied.' % os.path.basename(file))
+            return
+        return super().ftp_STOR(file, mode)
+
+
+nbs = ThreadedFTPServer(('127.0.0.1', 0), type('HB', (NoBinaryScripts,), {
+    'authorizer': strict_auth, 'passive_ports': range(33100, 33200)}))
+threading.Thread(target=nbs.serve_forever, daemon=True).start()
+SB = core.ConnectionSettings('FTP', '127.0.0.1', nbs.socket.getsockname()[1], 'u', 'p')
+pc18 = os.path.join(D, 'pc18', 'MadColony', 'Source')
+bat = b'@echo off\r\nrem build the mod\r\n' + b'x' * 20000 + b'\r\n'   # one long line too
+sh = b'#!/bin/sh\necho build\n'
+put(os.path.join(pc18, 'build.bat'), bat)
+put(os.path.join(pc18, 'build.sh'), sh)
+put(os.path.join(pc18, 'Mod.cs'), b'class Mod {}\n')
+put(os.path.join(pc18, 'tool.bat'), b'MZ\x00\x01 not really text')
+logs18 = Logs()
+res = core.Uploader(lambda: core.make_remote(SB), logs18, workers=2).run([os.path.dirname(pc18)], '/')
+got = lambda n: read(srv_path('MadColony', 'Source', n)) if os.path.exists(srv_path('MadColony', 'Source', n)) else None
+# (text mode lets the SERVER store line ends its own way: this Linux test server keeps LF, a
+# Windows host keeps CRLF - the same as with FileZilla)
+check('scripts the server refuses in binary mode are sent in text mode, like FileZilla',
+      got('build.bat') is not None and got('build.bat').replace(b'\r\n', b'\n') == bat.replace(b'\r\n', b'\n')
+      and got('build.sh') == sh, (res.failed, (got('build.bat') or b'')[:40]))
+check('... other files still go in binary mode, untouched', got('Mod.cs') == b'class Mod {}\n'
+      and NoBinaryScripts.refused.count('Mod.cs') == 0)
+check('... the Log says why', any('text mode' in l and 'build.bat' in l for l in logs18.lines))
+check('... a file that is not text is never converted: it fails with the server\'s reason',
+      [f for f, _ in res.failed] == ['MadColony/Source/tool.bat'] and 'Access denied' in res.failed[0][1]
+      and got('tool.bat') is None, res.failed)
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)

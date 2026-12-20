@@ -18,7 +18,9 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
     preview, rename, delete, permissions (chmod), copy path, new folder, sync this folder.
 - **Edit in place.**
   - A server file opens in your editor, and every save is uploaded back.
-  - Text files go to Notepad++, VS Code or Notepad.
+  - A pop-up asks which program to use (Notepad, Notepad++, VS Code … whatever is installed, the
+    Windows default program, or any other program). Tick "Always use this" to stop being asked
+    for that kind of file; Settings > Edit in place can make it ask again.
   - If Windows has no program for a file type, MadDrop falls back to Notepad. This fixes the
     "The system cannot find the file specified" error on `.xml`.
   - You can pick the editor in Settings.
@@ -35,6 +37,7 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
   as it grows. Errors and warnings are coloured, and you can filter the lines.
 - **Scheduled backups** of a server folder to your PC, daily or every N hours, keeping the newest
   N copies. They can also run when MadDrop is closed, through the Windows Task Scheduler.
+- **Ctrl+A** selects everything in a folder (on either side); Delete then removes it.
 - **Filter box** on each pane. Type part of a name, or a pattern like `*.xml`.
 - **Tabs.** Connect to several servers at once and drag files from one server tab to another.
 - **Security.**
@@ -49,15 +52,22 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
 
 ## Your data
 
-These files sit next to `MadDrop.exe`:
+Your data is kept in `%APPDATA%\MadDrop` (for example `C:\Users\you\AppData\Roaming\MadDrop`).
+It stays there whichever folder MadDrop runs from, so a new version unzipped somewhere else
+still has everything:
 
 - `mod_uploader_profiles.json`: sites, encrypted passwords and settings. ModDrop used the same file.
 - `moddrop_queue.json`: unfinished transfers.
 - `maddrop_known_hosts.json`: trusted servers.
+- `maddrop_backup.log`: the log of scheduled backups that ran without the window.
 
-On first start, MadDrop looks for an old ModDrop profiles file in the folder above it, in
-Downloads, on the Desktop and in Documents (and one folder down in each). If it finds one, it
-copies it in, so your sites come along.
+On first start with nothing there yet, MadDrop copies these files from the most recently used
+earlier copy it finds. It looks in its own folder and the folders around it, then in Downloads,
+on the Desktop and in Documents (also under OneDrive), up to three folders down. Saved passwords
+come along too, because they are encrypted for your Windows account, not for a folder.
+
+To keep everything next to `MadDrop.exe` instead (for a USB stick), put an empty file named
+`portable.txt` next to it.
 
 ## Build the Windows app
 
