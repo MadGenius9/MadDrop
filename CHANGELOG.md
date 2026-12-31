@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.2.3
+- **Edit in place** works on game hosts that send an error text without a reply code. Before, it
+  stopped with "The system cannot find the file specified" (3.1) or "Timed out" (3.2 to 3.2.2).
+- Preview and the live log viewer have the same fix.
+
 ## 3.2.2
 - **The version number** is next to the MadDrop name at the top of the window, and in the title bar.
 

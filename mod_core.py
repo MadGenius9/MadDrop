@@ -45,7 +45,7 @@ except Exception:
     paramiko = None
 
 APP_NAME = 'MadDrop'
-APP_VERSION = '3.2.2'
+APP_VERSION = '3.2.3'
 DEFAULT_PORTS = {'SFTP': 22, 'FTP': 21, 'FTPS': 21}
 PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
@@ -613,6 +613,10 @@ class Remote:
         """Up to `length` bytes of a remote file starting at `offset` (used by the preview)."""
         raise NotImplementedError
 
+    def stat_file(self, path: str):
+        """stat() for a path that is most likely a file."""
+        return self.stat(path)
+
     def is_dir(self, path: str) -> bool:
         e = self.stat(path)
         return bool(e and e.is_dir)
@@ -741,6 +745,8 @@ _EARLY_REFUSED = set()        # (host, port) of servers that want the data conne
 
 
 _REPLY = re.compile(r'[1-5]\d\d(?:[ -]|$)')        # how every FTP reply starts
+NO_REPLY = 2.0           # after a text without a code: seconds to wait for a real reply ...
+LATE_REPLY = 8.0         # ... and when the reply before it was an error
 
 
 def _no_delay(sock):
@@ -783,14 +789,29 @@ class _FtpLog:
         return line
 
     def getmultiline(self):
-        """Some Windows game hosts break an error over two lines without marking it as a multi-line
-        reply: '550 ...' and then 'The system cannot find the file specified.' The second line must
-        not be taken for the answer to the next command. (Not for the welcome line: there it means
-        that this is not an FTP server at all.)"""
+        """Some Windows game hosts send an error text without a reply code: "The system cannot find
+        the file specified." It is either the rest of the error before it ("550 ..." broken over two
+        lines) or the whole answer to this command. In the first case the real reply follows; in the
+        second nothing does, and the text counts as a refusal (550). (Not for the welcome line:
+        there it means that this is not an FTP server at all.)"""
         resp = super().getmultiline()
         while self.welcome is not None and not _REPLY.match(resp):
-            resp = super().getmultiline()
+            text = resp
+            self.sock.settimeout(min(self.timeout, LATE_REPLY if self._after_error else NO_REPLY))
+            try:
+                resp = super().getmultiline()
+            except (socket.timeout, TimeoutError):
+                # a reader that has timed out once refuses to go on: make a new one
+                self.file = self.sock.makefile('r', encoding=self.encoding)
+                self.no_codes = True
+                resp = '550 ' + text
+            finally:
+                self.sock.settimeout(self.timeout)
+        self._after_error = resp[:1] in ('4', '5')
         return resp
+
+    _after_error = False      # the last reply was an error, so the rest of its text may follow
+    no_codes = False          # this server has answered a command with a text without a code
 
     def _redundant(self, cmd: str) -> bool:
         up = cmd.upper()
@@ -1320,11 +1341,20 @@ class FtpRemote(Remote):
         if path == '/':
             return RemoteEntry('/', True)
         name = posixpath.basename(path)
+        if self.ftp.no_codes:                   # each refusal costs seconds there: look in the listing
+            e = self._listed(path)
+            if e is not None:
+                return e
         if self._is_dir_cwd(path):
             return RemoteEntry(name, True)
         size = self.file_size(path)
         if size is not None:
             return RemoteEntry(name, False, size, self._mdtm(path))
+        return self._listed(path)
+
+    def _listed(self, path):
+        """The entry for `path` in the listing of its folder, or None."""
+        name = posixpath.basename(path)
         try:
             for e in self.listdir(posixpath.dirname(path)):
                 if e.name == name:
@@ -1332,6 +1362,12 @@ class FtpRemote(Remote):
         except ftplib.error_perm:
             pass
         return None
+
+    def stat_file(self, path):
+        """Look in the folder's listing first: stat() starts with CWD, and some game hosts do not
+        answer a CWD to a file properly."""
+        path = norm_remote(path)
+        return self._listed(path) or self.stat(path)
 
     def mkdir(self, path):
         """Create a folder. Returns False if it was already there, True if just created.

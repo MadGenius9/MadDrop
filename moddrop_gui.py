@@ -4107,7 +4107,7 @@ class LogViewer(ctk.CTkToplevel):
                 if r is None or not r.connected:
                     r = core.make_remote(self.conn)
                     r.connect()
-                st = r.stat(self.path)
+                st = r.stat_file(self.path)
                 if st is None or st.is_dir:
                     self._ui(lambda: self.status.configure(text='The file is not there (yet) - still watching…'))
                 else:
