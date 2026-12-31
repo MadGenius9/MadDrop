@@ -333,7 +333,7 @@ class EditManager:
         r = self.make_remote()
         try:
             r.connect()
-            st = r.stat(remote_path)
+            st = r.stat_file(remote_path)
             if st is None or st.is_dir:
                 raise core.FriendlyError(f'{remote_path} is not a file on the server.')
             r.download(remote_path, local, lambda n: None, None)
@@ -434,12 +434,12 @@ class EditManager:
                 try:
                     r.connect()
                     changed = ''
-                    st = r.stat(s.remote)
+                    st = r.stat_file(s.remote)
                     if st is not None and (st.mtime, st.size) != s.remote_sig and st.size != s.remote_sig[1]:
                         changed = ' (the server copy had changed since you opened it - it was replaced)'
                     r.upload(s.local, s.remote, lambda n: None, None)
                     try:
-                        st2 = r.stat(s.remote)
+                        st2 = r.stat_file(s.remote)
                         s.remote_sig = (st2.mtime, st2.size) if st2 else s.remote_sig
                     except Exception:
                         pass
@@ -554,7 +554,7 @@ def fetch_preview(remote: core.Remote, path: str, size: Optional[int] = None, te
     name = posixpath.basename(path)
     kind = classify(name)
     if size is None:
-        st = remote.stat(path)
+        st = remote.stat_file(path)
         size = st.size if st else 0
     if kind == 'binary':
         head = remote.read_range(path, 0, 2048) if size else b''

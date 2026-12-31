@@ -1327,6 +1327,50 @@ r.close()
 check('... and every answer still belongs to its own command',
       steps[0] is None and steps[1:4] == [True, False, 20] and steps[4] == ['admin.xml'], steps)
 
+# ---- a host that answers a CWD to a file with a text that has no reply code at all ---------------
+class NoCodes(SplitErrors):
+    seen = []
+
+    def respond(self, resp, *a, **k):
+        if resp.startswith('5'):
+            self.push('The system cannot find the file specified.\r\n')
+            return
+        return FTPHandler.respond(self, resp, *a, **k)
+
+    def pre_process_command(self, line, cmd, arg):
+        NoCodes.seen.append(cmd)
+        return super().pre_process_command(line, cmd, arg)
+
+
+nc_srv = ThreadedFTPServer(('127.0.0.1', 0), type('HN', (NoCodes,), {
+    'authorizer': auth, 'passive_ports': range(33800, 33900)}))
+threading.Thread(target=nc_srv.serve_forever, daemon=True).start()
+SN = core.ConnectionSettings('FTP', '127.0.0.1', nc_srv.socket.getsockname()[1], 'u', 'p')
+put(srv_path('Saves', 'admin.xml'), b'<admin/>')
+core.NO_REPLY, core.LATE_REPLY = 0.4, 0.8
+opened, err = [], ''
+em = mt.EditManager(lambda: core.PooledRemote(SN), opener=lambda p: opened.append(read(p)),
+                    temp_root=os.path.join(D, 'edit2'))
+try:
+    es = em.start('/Saves/admin.xml')
+    put(es.local, b'<admin changed="2"/>')
+    em.sync_now(es.key)
+    err = es.error
+except Exception as e:
+    err = repr(e)
+em.stop_all()
+check('Edit in place works on a host whose errors have no reply code, without a CWD to the file',
+      opened == [b'<admin/>'] and not err and read(srv_path('Saves', 'admin.xml')) == b'<admin changed="2"/>'
+      and 'CWD' not in NoCodes.seen, (opened, err, NoCodes.seen))
+r = core.make_remote(SN)
+r.connect()
+steps = [r.is_dir('/Saves/admin.xml'), r.is_dir('/Saves'), r.file_size('/Saves/admin.xml'), r.stat('/Saves/none.xml'),
+         r.stat('/Saves/admin.xml').size, [e.name for e in r.listdir('/Saves')], r.pwd()]
+r.close()
+check('... a text without a code counts as a refusal, and the next answers are read correctly',
+      steps[:3] == [False, True, 20] and steps[3] is None and steps[4] == 20 and steps[5] == ['admin.xml'], steps)
+core.NO_REPLY, core.LATE_REPLY = 2.0, 8.0
+
 # importing the sitemanager.xml of another FTP program
 sm = again.import_sitemanager('<X><Servers><Folder>Games<Server><Host>h.example</Host><Port>2121</Port>'
                               '<Protocol>0</Protocol><User>u</User><Pass encoding="base64">cHc=</Pass>'
