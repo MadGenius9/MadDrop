@@ -1,4 +1,4 @@
-"""MadDrop - saved sites ("site manager"), encrypted passwords and FileZilla import.
+"""MadDrop - saved sites ("site manager"), encrypted passwords and site import.
 
 * Passwords are encrypted before they touch the disk:
     - Windows: DPAPI (CryptProtectData through ctypes) - tied to the Windows user, no prompt.
@@ -6,7 +6,7 @@
 * Old plain-text entries in mod_uploader_profiles.json are migrated and the plain text wiped.
 * Sites live in folders ("Game servers/7 Days to Die"); each has name, protocol, host, port, user,
   default local / remote folders and notes.
-* FileZilla's sitemanager.xml can be imported (folders, hosts, users, passwords).
+* A sitemanager.xml from another FTP program can be imported (folders, hosts, users, passwords).
 """
 from __future__ import annotations
 
@@ -165,6 +165,9 @@ class Vault:
             except InvalidToken as e:
                 raise VaultError('The saved password cannot be decrypted with this master password') from e
         raise VaultError('Unknown password format')
+
+
+IMPORT_FOLDER = 'Imported sites'
 
 
 @dataclass
@@ -394,10 +397,10 @@ class SiteStore(core.ProfileStore):
             return None
         return None
 
-    # -- FileZilla ---------------------------------------------------------------------------
-    def import_filezilla(self, source, into_folder: str = 'FileZilla import') -> ImportResult:
+    # -- sitemanager.xml ---------------------------------------------------------------------
+    def import_sitemanager(self, source, into_folder: str = IMPORT_FOLDER) -> ImportResult:
         """`source`: path to sitemanager.xml, or the XML text. Returns what was added / skipped."""
-        sites, skipped, nfolders = parse_filezilla(source)
+        sites, skipped, nfolders = parse_sitemanager(source)
         res = ImportResult(skipped=skipped, folders=nfolders)
         for s in sites:
             folder = '/'.join(x for x in (into_folder, s['folder']) if x)
@@ -414,11 +417,11 @@ class SiteStore(core.ProfileStore):
         return res
 
 
-_FZ_PROTOCOL = {'0': 'FTP', '7': 'FTP', '1': 'SFTP', '3': 'FTPS', '4': 'FTPS', '5': 'FTPS'}
+_SM_PROTOCOL = {'0': 'FTP', '7': 'FTP', '1': 'SFTP', '3': 'FTPS', '4': 'FTPS', '5': 'FTPS'}
 
 
-def _fz_remote_dir(text: str) -> str:
-    """FileZilla stores '1 0 4 /var 3 log' = type, prefix-length, then (length, segment) pairs."""
+def _sm_remote_dir(text: str) -> str:
+    """The file stores '1 0 4 /var 3 log' = type, prefix-length, then (length, segment) pairs."""
     text = (text or '').strip()
     if not text:
         return ''
@@ -437,14 +440,14 @@ def _fz_remote_dir(text: str) -> str:
         return ''
 
 
-def parse_filezilla(source) -> Tuple[List[dict], List[str], int]:
+def parse_sitemanager(source) -> Tuple[List[dict], List[str], int]:
     if isinstance(source, (str, os.PathLike)) and not str(source).lstrip().startswith('<'):
         root = ET.parse(str(source)).getroot()
     else:
         root = ET.fromstring(source if isinstance(source, (str, bytes)) else str(source))
     servers = root.find('Servers')
     if servers is None:
-        raise ValueError('This is not a FileZilla sitemanager.xml (no <Servers> section).')
+        raise ValueError('This is not a sitemanager.xml (no <Servers> section).')
     sites = []
     skipped = []
     count = [0]
@@ -462,7 +465,7 @@ def parse_filezilla(source) -> Tuple[List[dict], List[str], int]:
             elif child.tag == 'Server':
                 host = text(child, 'Host')
                 name = text(child, 'Name') or host
-                proto = _FZ_PROTOCOL.get(text(child, 'Protocol', '0'))
+                proto = _SM_PROTOCOL.get(text(child, 'Protocol', '0'))
                 if not host:
                     skipped.append(f'{name}: no host')
                     continue
@@ -490,10 +493,10 @@ def parse_filezilla(source) -> Tuple[List[dict], List[str], int]:
                         elif enc == '':
                             pw = pe.text
                         if enc == 'crypt':
-                            skipped.append(f'{name}: password is protected by a FileZilla master password - not imported')
+                            skipped.append(f'{name}: password is protected by a master password - not imported')
                 sites.append({'name': name, 'folder': path, 'protocol': proto, 'host': host, 'port': port,
                               'username': user, 'password': pw, 'notes': text(child, 'Comments'),
                               'local_dir': text(child, 'LocalDir'),
-                              'remote_dir': _fz_remote_dir(text(child, 'RemoteDir'))})
+                              'remote_dir': _sm_remote_dir(text(child, 'RemoteDir'))})
     walk(servers, '')
     return sites, skipped, count[0]

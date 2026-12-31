@@ -26,7 +26,7 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
   - You can pick the editor in Settings.
 - **Deploy as mod.** If the server already has that mod, MadDrop moves the old one to
   `MadDrop_Backups/<name>_<date>` (outside the Mods folder) and then uploads the new one.
-- **Layout like FileZilla.** Drag the gap between the PC and server panes, or above the Transfers
+- **Resizable layout.** Drag the gap between the PC and server panes, or above the Transfers
   panel, to resize them. MadDrop remembers the sizes.
 - **Compare folders** (Ctrl+K). Rows are coloured:
   - yellow: only on that side
@@ -45,7 +45,7 @@ MadDrop 3.1 is the next version of ModDrop 3.0.
     connect. If one changes, MadDrop stops and warns you before sending anything.
   - **Logins:** SSH key logins work with OpenSSH or PEM keys and the Pageant / OpenSSH agent.
   - **FTPS:** FTPS reuses the TLS session on data connections, so strict servers such as vsftpd
-    and FileZilla Server work.
+    work.
   - **Passwords** are encrypted with Windows DPAPI.
 - **Updates.** Use *Settings > Check for updates*, or let it check when MadDrop starts. It installs
   the newest GitHub Release, restarts, and keeps your sites and settings.

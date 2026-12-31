@@ -1,7 +1,7 @@
 # Changelog
 
 ## 3.1 - MadDrop
-- **Compare folders** (Compare button or Ctrl+K). Both panes get FileZilla-style colours:
+- **Compare folders** (Compare button or Ctrl+K). Rows in both panes are coloured:
   - yellow: only on that side
   - red: size differs
   - green: newer on that side
@@ -34,7 +34,7 @@
     the file specified" on `.xml`.
   - Choose the editor in Settings.
 - **Layout and filter:**
-  - Resizable panes like FileZilla: drag the gaps, and the sizes are remembered.
+  - Resizable panes: drag the gaps, and the sizes are remembered.
   - Collapsing the Transfers panel gives its space back to the panes.
   - Filter box on both panes (text or `*.xml`).
 - **Security:**

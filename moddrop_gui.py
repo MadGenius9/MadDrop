@@ -1318,7 +1318,7 @@ class App(*_BASES):
                                       border_color=th.BORDER, command=self.plus_menu)
         Tooltip(self.plus_btn, 'New tab  (Ctrl+T)')
 
-        # FileZilla-style layout: drag the gaps to resize. Top/bottom split (file panes | transfers),
+        # Resizable layout: drag the gaps to resize. Top/bottom split (file panes | transfers),
         # and inside the top a left/right split (PC pane + buttons | server pane). Sizes are remembered.
         sash = dict(bd=0, sashwidth=10, sashrelief='flat', opaqueresize=True, showhandle=False, borderwidth=0,
                     bg=self._mode_color(th.BG))
@@ -1883,7 +1883,7 @@ class App(*_BASES):
             self.local_refresh()
 
     def connect_site(self, name: str, password: Optional[str] = None, new_tab: bool = False):
-        """Open a saved site (used by the Site manager and the FileZilla importer). A tab that is already
+        """Open a saved site (used by the Site manager and the site importer). A tab that is already
         connected to something else is kept: the site opens in a new tab."""
         prof = self.store.get(name)
         if not prof:
