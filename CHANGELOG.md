@@ -50,6 +50,8 @@
   - Sync deletes server files on all connections at once.
   - Uploads send a big file (4 MB or more) alongside the small ones, not after them.
   - The second and later connections log in with fewer commands.
+  - Connections stay logged in for 2 minutes after a transfer, delete or sync, and the next one uses
+    them. They log out on Disconnect, and when the server refuses a new login.
 - **Transfer control:**
   - Pause / Resume per tab.
   - Upload and download speed limits that apply immediately.

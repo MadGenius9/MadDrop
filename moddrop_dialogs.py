@@ -653,13 +653,13 @@ class SyncDialog(BigDialog):
         def work():
             r = None
             try:
-                r = core.make_remote(s)
+                r = core.PooledRemote(s)
                 r.connect()
 
                 def prog(side, folders, files, cur):
                     app.post(lambda: self._progress(side, folders, files, cur), self.sess)
                 items = sy.preview(local, r, remote, direction, junk, dele, cancel, prog,
-                                   lambda: core.make_remote(s), w)
+                                   lambda: core.PooledRemote(s), w)
                 app.post(lambda: self._compared(items), self.sess)
             except core.CancelledError:
                 app.post(lambda: self._compare_failed('Stopped.'), self.sess)
@@ -835,7 +835,7 @@ class PreviewWindow(BigDialog):
 
         def work():
             try:
-                p = mt.fetch_preview_standalone(lambda: core.make_remote(s), path, size)
+                p = mt.fetch_preview_standalone(lambda: core.PooledRemote(s), path, size)
                 app.post(lambda: self._show(p), sess)
             except Exception as e:
                 msg = core.friendly_error(e, s.host, s.port, s.protocol)

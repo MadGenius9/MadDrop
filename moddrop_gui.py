@@ -2027,7 +2027,10 @@ class App(*_BASES):
         self.connected = False
         sess.connecting = False
         if r:
-            threading.Thread(target=r.close, daemon=True).start()
+            def bye():
+                r.close()
+                core.POOL.drop(r.s)
+            threading.Thread(target=bye, daemon=True).start()
         self._set_status('off', 'Not connected')
         self.remote.tree.delete(*self.remote.tree.get_children())
         self.remote.sub_lbl.configure(text='not connected')
@@ -2324,7 +2327,7 @@ class App(*_BASES):
 
         def work():
             try:
-                res = core.delete_many(lambda: core.make_remote(s), items, rep, cancel, workers=w,
+                res = core.delete_many(lambda: core.PooledRemote(s), items, rep, cancel, workers=w,
                                        host_desc=(s.host, s.port, s.protocol))
             except Exception as e:
                 msg = core.friendly_error(e, s.host, s.port, s.protocol)
@@ -2519,7 +2522,7 @@ class App(*_BASES):
 
         def work():
             try:
-                res = mt.run_job(job, lambda: core.make_remote(conn), rep, cancel, workers=w, skip_junk=junk,
+                res = mt.run_job(job, lambda: core.PooledRemote(conn), rep, cancel, workers=w, skip_junk=junk,
                                  host_desc=(conn.host, conn.port, conn.protocol), retries=6, safe_overwrite=safe)
                 self.post(lambda: (self._finish_batch(kind, res, None, dest), self.local_refresh()))
             except Exception as e:
@@ -2651,7 +2654,7 @@ class App(*_BASES):
 
         def work():
             try:
-                up = core.Uploader(lambda: core.make_remote(s), rep, cancel, sync=sync, delete_extra=delete_extra,
+                up = core.Uploader(lambda: core.PooledRemote(s), rep, cancel, sync=sync, delete_extra=delete_extra,
                                    confirm_delete=confirm_delete, host_desc=(s.host, s.port, s.protocol),
                                    safe_overwrite=safe, **opts)
                 res = up.run(paths, dest)
@@ -2743,7 +2746,7 @@ class App(*_BASES):
 
         def work():
             try:
-                dl = core.Downloader(lambda: core.make_remote(s), rep, cancel, host_desc=(s.host, s.port, s.protocol),
+                dl = core.Downloader(lambda: core.PooledRemote(s), rep, cancel, host_desc=(s.host, s.port, s.protocol),
                                      **opts)
                 res = dl.run(items, dest)
                 self.post(lambda: (self._finish_batch('Download', res, dl, dest), self.local_refresh()))
@@ -2821,7 +2824,7 @@ class App(*_BASES):
         def notify(ev, es, text):
             self.post(lambda: self._edit_event(ev, es, text), sess)
         sess.edit_key = key
-        sess.edit = mt.EditManager(lambda c=c: core.make_remote(c), opener=lambda path: self.opener(path),
+        sess.edit = mt.EditManager(lambda c=c: core.PooledRemote(c), opener=lambda path: self.opener(path),
                                    notify=notify, site=f'{c.host}:{c.port}:{c.username}')
 
     def edit_selected(self, name: Optional[str] = None, force_ask: bool = False):
@@ -2923,7 +2926,7 @@ class App(*_BASES):
 
         def work():
             try:
-                res = sy.apply(todo, local, remote, lambda: core.make_remote(s), rep, cancel, workers=w,
+                res = sy.apply(todo, local, remote, lambda: core.PooledRemote(s), rep, cancel, workers=w,
                                host_desc=(s.host, s.port, s.protocol), retries=6, safe_overwrite=safe)
                 self.post(lambda: self._finish_sync(res))
             except Exception as e:
@@ -2968,13 +2971,13 @@ class App(*_BASES):
 
         def work():
             try:
-                dl = core.Downloader(lambda: core.make_remote(s), rep, cancel, host_desc=(s.host, s.port, s.protocol),
+                dl = core.Downloader(lambda: core.PooledRemote(s), rep, cancel, host_desc=(s.host, s.port, s.protocol),
                                      **opts)
                 r1 = dl.run(items, tmp)
                 if r1.failed or r1.cancelled:
                     self.post(lambda: self._finish_batch('Download', r1, dl, tmp), src)
                     return
-                up = core.Uploader(lambda: core.make_remote(d), rep, cancel, host_desc=(d.host, d.port, d.protocol),
+                up = core.Uploader(lambda: core.PooledRemote(d), rep, cancel, host_desc=(d.host, d.port, d.protocol),
                                    safe_overwrite=safe, **opts)
                 r2 = up.run([os.path.join(tmp, n) for n in sorted(os.listdir(tmp))], dest_dir)
 

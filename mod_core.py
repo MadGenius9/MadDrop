@@ -480,8 +480,28 @@ class Remote:
         self._dirs_known = set()
         self.log = lambda m: None
 
-    def connect(self): raise NotImplementedError
+    def connect(self):
+        try:
+            self._login()
+        except (TrustError, FriendlyError):
+            raise
+        except Exception:
+            # the server may be full because of logins kept open for later: give them back, try again
+            if not POOL.drop(self.s):
+                raise
+            self._login()
+
+    def _login(self): raise NotImplementedError
     def close(self): raise NotImplementedError
+
+    def still_alive(self, ask: bool) -> bool:
+        """Can an idle connection still be used? ask=True costs one round trip."""
+        raise NotImplementedError
+
+    def park(self):
+        """Get ready to wait for the next job: finish what is pending, forget what may change."""
+        self._dirs_known.clear()
+        self.log = lambda m: None
 
     def kill(self):
         """Drop the connection immediately (called from another thread on Cancel)."""
@@ -1016,7 +1036,7 @@ class FtpRemote(Remote):
         self._home = '/'
         self._prefer_rel = False
 
-    def connect(self):
+    def _login(self):
         s = self.s
         if self.tls:
             ctx = ssl.create_default_context()
@@ -1098,6 +1118,22 @@ class FtpRemote(Remote):
                 except Exception:
                     pass
         self.ftp = None
+
+    def park(self):
+        self.ftp.drain()              # the last files' dates (their refusals still go to the old log)
+        self.ftp.cur_dir = None       # another connection may remove that folder meanwhile
+        super().park()
+
+    def still_alive(self, ask):
+        sk = self.ftp.sock
+        sk.settimeout(ALIVE_TIMEOUT)
+        try:
+            # nothing should be waiting: if there is, it is the server's goodbye
+            if select.select([sk], [], [], 0)[0]:
+                return False
+            return not ask or self.ftp.voidcmd('NOOP')[:1] == '2'
+        finally:
+            sk.settimeout(self.s.timeout)
 
     def pwd(self):
         return norm_remote(self.ftp.pwd())
@@ -1537,7 +1573,7 @@ class SftpRemote(Remote):
         self.client = None
         self.sftp = None
 
-    def connect(self):
+    def _login(self):
         if paramiko is None:
             raise FriendlyError("SFTP needs the 'paramiko' package. Run: pip install paramiko")
         s = self.s
@@ -1670,6 +1706,16 @@ class SftpRemote(Remote):
                     o.close()
             except Exception:
                 pass
+
+    def still_alive(self, ask):
+        if not self.client.is_active():
+            return False
+        ch = self.sftp.get_channel()
+        ch.settimeout(ALIVE_TIMEOUT)
+        try:
+            return not ask or bool(self.sftp.normalize('.'))
+        finally:
+            ch.settimeout(self.s.timeout)
 
     def pwd(self):
         return norm_remote(self.sftp.normalize('.'))
@@ -1845,6 +1891,154 @@ def make_remote(settings: ConnectionSettings) -> Remote:
     if proto == 'FTP':
         return FtpRemote(settings, tls=False)
     raise FriendlyError(f'Unknown protocol: {settings.protocol}')
+
+
+# ------------------------------------------------------------ connections kept open between jobs
+POOL_IDLE = 120.0          # seconds an unused connection stays logged in
+ALIVE_TIMEOUT = 4.0        # ... and how long to wait for its answer before logging in afresh
+
+
+class ConnectionPool:
+    """Logged-in connections left by finished jobs. Logging in costs about nine round trips, and some
+    hosts add a delay of their own; the next transfer to the same server skips all that."""
+
+    def __init__(self):
+        self._lk = threading.Lock()
+        self._idle = []            # (time parked, settings, remote), oldest first
+        self._reaping = False
+
+    @staticmethod
+    def _discard(remotes):
+        for r in remotes:
+            try:
+                sk = getattr(getattr(r, 'ftp', None), 'sock', None)
+                if sk is not None:
+                    sk.settimeout(ALIVE_TIMEOUT)
+                r.close()
+            except Exception:
+                pass
+
+    def _pop(self, match) -> list:
+        with self._lk:
+            out = [e for e in self._idle if match(e)]
+            self._idle = [e for e in self._idle if not match(e)]
+        return [e[2] for e in out]
+
+    def give(self, remote: Remote):
+        """Keep a connection in good order for later; one that is not is closed."""
+        try:
+            remote.park()
+        except Exception:
+            self._discard([remote])
+            return
+        with self._lk:
+            entry = (time.monotonic(), dataclasses.replace(remote.s), remote)
+            full = sum(e[1] == entry[1] for e in self._idle) >= MAX_WORKERS
+            if not full:
+                self._idle.append(entry)
+                if not self._reaping:
+                    self._reaping = True
+                    threading.Thread(target=self._reap, daemon=True, name='maddrop-idle').start()
+        if full:
+            self._discard([remote])
+
+    def take(self, settings: ConnectionSettings) -> Optional[Remote]:
+        """A connection that still works, or None. When one turns out dead, the others for that
+        server most likely are too (sleep, a network change): none of them is tried."""
+        with self._lk:
+            entry = next((e for e in reversed(self._idle) if e[1] == settings), None)
+            if entry is None:
+                return None
+            self._idle.remove(entry)
+        t, _, remote = entry
+        try:
+            if remote.still_alive(ask=time.monotonic() - t > 5):
+                return remote
+        except Exception:
+            pass
+        for r in [remote] + self._pop(lambda e: e[1] == settings):
+            r.kill()
+        return None
+
+    def drop(self, settings: ConnectionSettings) -> int:
+        """Log out every idle connection to this server. Returns how many there were."""
+        where = (settings.host.lower(), settings.port)
+        gone = self._pop(lambda e: (e[1].host.lower(), e[1].port) == where)
+        self._discard(gone)
+        return len(gone)
+
+    def _reap(self):
+        while True:
+            time.sleep(min(5.0, POOL_IDLE / 4))
+            old = time.monotonic() - POOL_IDLE
+            self._discard(self._pop(lambda e: e[0] < old))
+            with self._lk:
+                if not self._idle:
+                    self._reaping = False
+                    return
+
+
+POOL = ConnectionPool()
+
+
+class PooledRemote:
+    """A Remote whose connect() takes an idle connection when there is one, and whose close() leaves
+    it for the next job. Everything else goes to the real Remote. After any error that could leave
+    an unread reply or a half-sent file behind, close() really closes."""
+
+    def __init__(self, settings: ConnectionSettings):
+        self.__dict__.update(_r=make_remote(settings), _dirty=False)
+
+    def __getattr__(self, name):
+        v = getattr(self._r, name)
+        if not callable(v) or name == 'log':
+            return v
+
+        def call(*a, **k):
+            if name in ('read_range', 'download_range') and isinstance(self._r, FtpRemote):
+                self.__dict__['_dirty'] = True         # these may stop in the middle of a file
+            try:
+                return v(*a, **k)
+            except BaseException as e:
+                if not self._harmless(e):
+                    self.__dict__['_dirty'] = True
+                raise
+        return call
+
+    def __setattr__(self, name, value):
+        setattr(self._r, name, value)
+
+    def _harmless(self, e) -> bool:
+        """The server just said no to one command."""
+        if isinstance(self._r, FtpRemote):
+            return isinstance(e, ftplib.error_perm) and _reply_code(e) not in ('530', '532')
+        return isinstance(e, OSError) and not isinstance(e, (socket.timeout, ConnectionError))
+
+    def _swap(self, remote):
+        remote.log = self._r.log
+        self.__dict__.update(_r=remote, _dirty=False)
+
+    def connect(self):
+        if self._r.connected:
+            return
+        idle = POOL.take(self._r.s)
+        if idle is not None:
+            self._swap(idle)
+            self._r.log('Using a connection that is still open.')
+            return
+        self._r.connect()
+        self.__dict__['_dirty'] = False
+
+    def close(self):
+        r = self._r
+        if r.connected and not self._dirty:
+            self._swap(make_remote(r.s))
+            POOL.give(r)
+        else:
+            r.close()
+
+    def kill(self):
+        self._r.kill()
 
 
 def test_connection(settings: ConnectionSettings) -> Tuple[bool, str]:

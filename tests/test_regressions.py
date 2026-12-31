@@ -1188,6 +1188,106 @@ check('FTPS: after a refused upload the connection carries on in step',
 r.close()
 socket.create_connection = _create_connection
 
+# ---- connections stay open between jobs ----------------------------------------------------------
+class Counting(FTPHandler):
+    logins = 0
+    limit = 99
+    live = set()
+
+    def ftp_PASS(self, line):
+        if len(Counting.live) >= Counting.limit:
+            self.respond('530 Too many connections for this user.')
+            return
+        return super().ftp_PASS(line)
+
+    def on_login(self, username):
+        Counting.logins += 1
+        Counting.live.add(self)
+
+    def on_disconnect(self):
+        Counting.live.discard(self)
+
+
+pool_srv = ThreadedFTPServer(('127.0.0.1', 0), type('HP', (Counting,), {
+    'authorizer': auth, 'passive_ports': range(33500, 33700)}))
+threading.Thread(target=pool_srv.serve_forever, daemon=True).start()
+SP = core.ConnectionSettings('FTP', '127.0.0.1', pool_srv.socket.getsockname()[1], 'u', 'p')
+
+
+def idle():
+    return [e[2] for e in core.POOL._idle if e[1] == SP]
+
+
+def job(to, **k):
+    return core.Uploader(lambda: core.PooledRemote(SP), Logs(), workers=3, retry_delay=0.1, **k).run([pc21], to)
+
+
+pc21 = os.path.join(D, 'pc21', 'Pool')
+for i in range(12):
+    put(os.path.join(pc21, f'{i}.xml'), b'%d' % i * 500, 1700000000 + i * 10)
+a = job('/p1')
+n1 = Counting.logins
+os.rename(srv_path('p1'), srv_path('p1_moved'))        # nothing remembered about folders may survive
+b = job('/p1')
+back = core.Downloader(lambda: core.PooledRemote(SP), Logs(), workers=3).run([('/p1', True, 0)], os.path.join(D, 'pool_dl'))
+check('the next jobs use the connections of the first: no new logins',
+      not (a.failed or b.failed or back.failed) and 1 <= n1 <= 3 and Counting.logins <= 3 and len(idle()) <= 3
+      and all(read(os.path.join(pc21, f'{i}.xml')) == read(os.path.join(D, 'pool_dl', 'p1', 'Pool', f'{i}.xml'))
+              for i in range(12)), (n1, Counting.logins, len(idle())))
+check('... and every date was set before the job ended',
+      all(int(os.stat(srv_path('p1', 'Pool', f'{i}.xml')).st_mtime) == 1700000000 + i * 10 for i in range(12)))
+
+for r in idle():                                       # the server / router dropped them while idle
+    r.ftp.sock.shutdown(socket.SHUT_RDWR)
+n = Counting.logins
+t0 = time.time()
+c = job('/p2')
+check('connections that died while idle are replaced without a failed file or a retry wait',
+      not c.failed and Counting.logins > n and time.time() - t0 < 3, (c.failed, Counting.logins - n))
+
+silent = idle()[-1]                                    # one that no longer answers, idle for a while
+core.POOL._idle = [(t - 60, st, r) for t, st, r in core.POOL._idle]
+silent.still_alive = lambda ask: ask and (_ for _ in ()).throw(socket.timeout('timed out'))
+check('... also one that just stops answering', not job('/p3').failed and silent not in idle())
+
+pr = core.PooledRemote(SP)
+pr.connect()
+stop = threading.Event()
+put(os.path.join(D, 'pool_big.bin'), os.urandom(3000000))
+try:
+    pr.upload(os.path.join(D, 'pool_big.bin'), '/half.bin', lambda n: stop.set(), stop)
+except core.CancelledError:
+    pass
+broken = pr._r
+pr.close()
+check('a connection cut off in the middle of a file is not kept', broken not in idle() and not broken.connected)
+pr = core.PooledRemote(SP)
+pr.connect()
+try:
+    pr.remove('/not/there.txt')
+except ftplib.error_perm:
+    pass
+fine = pr._r
+pr.close()
+check('... one where the server only refused a command is', fine in idle())
+
+job('/p4')
+kept = len(idle())
+Counting.limit = len(Counting.live)                 # the server is full - with our idle logins
+r = core.make_remote(core.ConnectionSettings('FTP', '127.0.0.1', SP.port, 'u', 'p'))
+r.connect()
+check('a server that is full gets the idle logins back, and the new connection gets in',
+      kept > 0 and r.pwd() == '/' and not idle(), kept)
+r.close()
+Counting.limit = 99
+job('/p5')
+core.POOL_IDLE = 0.4
+end = time.time() + 8
+while (idle() or Counting.live) and time.time() < end:
+    time.sleep(0.05)
+check('idle connections log out by themselves', not idle() and not Counting.live, (len(idle()), len(Counting.live)))
+core.POOL_IDLE = 120.0
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')
