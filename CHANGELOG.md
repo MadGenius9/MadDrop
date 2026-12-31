@@ -44,7 +44,14 @@
   - Up to 10 connections.
   - Big downloads (32 MB or more) are fetched in up to 4 parallel parts when connections are idle.
   - SFTP flow-control window raised from 2 MB to 32 MB, which helps on long-distance links.
-  - TCP_NODELAY on SFTP.
+  - TCP_NODELAY on SFTP, FTP and FTPS. On FTP it saves a round trip for each uploaded file.
+  - FTPS uploads need about one to two fewer round trips for each file.
+  - Folder downloads and the sync Compare list server folders on all connections at once.
+  - Sync deletes server files on all connections at once.
+  - Uploads send a big file (4 MB or more) alongside the small ones, not after them.
+  - The second and later connections log in with fewer commands.
+  - Connections stay logged in for 2 minutes after a transfer, delete or sync, and the next one uses
+    them. They log out on Disconnect, and when the server refuses a new login.
 - **Transfer control:**
   - Pause / Resume per tab.
   - Upload and download speed limits that apply immediately.

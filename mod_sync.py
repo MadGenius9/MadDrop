@@ -109,27 +109,84 @@ def scan_local(root: str, skip_junk: bool = True, cancel: Optional[threading.Eve
 
 def scan_remote(remote: core.Remote, root: str, skip_junk: bool = True,
                 cancel: Optional[threading.Event] = None,
-                progress: Optional[Callable[[int, int, str], None]] = None) -> Dict[str, Entry]:
+                progress: Optional[Callable[[int, int, str], None]] = None,
+                make_remote: Optional[Callable[[], core.Remote]] = None, workers: int = 1) -> Dict[str, Entry]:
+    """Everything under `root` on the server. With make_remote and workers > 1, up to workers - 1
+    extra connections help once a few folders are waiting (each folder costs about three round
+    trips). An extra connection that is refused or drops hands its folder back to the others."""
     out = {}
-    folders = files = 0
+    count = [0, 0]                                  # folders, files
     stack = [('', core.norm_remote(root))]
-    while stack:
-        rel, path = stack.pop()
-        if cancel is not None and cancel.is_set():
-            raise core.CancelledError()
-        for e in remote.listdir(path):
+    cv = threading.Condition()
+    busy = [0]
+    stop = [False]
+    helpers = []
+
+    def add(rel, path, entries):
+        for e in entries:
             if core._is_junk(e.name, skip_junk):
                 continue
             r = f'{rel}/{e.name}' if rel else e.name
             if e.is_dir:
                 out[r] = Entry(True, 0, None)
-                folders += 1
+                count[0] += 1
                 stack.append((r, core.rjoin(path, e.name)))
             else:
                 out[r] = Entry(False, e.size or 0, e.mtime)
-                files += 1
+                count[1] += 1
         if progress:
-            progress(folders, files, rel or '/')
+            progress(count[0], count[1], rel or '/')
+
+    def walk(r):
+        while True:
+            with cv:
+                while not stack and busy[0] and not stop[0]:
+                    if cancel is not None and cancel.is_set():
+                        break
+                    cv.wait(0.1)
+                if cancel is not None and cancel.is_set():
+                    raise core.CancelledError()
+                if stop[0] or not stack:
+                    return
+                rel, path = stack.pop()
+                busy[0] += 1
+            entries = None
+            try:
+                entries = r.listdir(path)
+            finally:
+                with cv:
+                    busy[0] -= 1
+                    if entries is None:
+                        stack.append((rel, path))
+                    else:
+                        add(rel, path, entries)
+                    cv.notify_all()
+            if r is remote and make_remote is not None and not helpers and len(stack) >= 4:
+                for _ in range(min(workers - 1, len(stack) - 1)):
+                    th = threading.Thread(target=helper, daemon=True, name='maddrop-list')
+                    helpers.append(th)
+                    th.start()
+
+    def helper():
+        r = None
+        try:
+            r = make_remote()
+            r.connect()
+            walk(r)
+        except Exception:
+            pass                                    # the other connections carry on
+        finally:
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+    try:
+        walk(remote)
+    finally:
+        with cv:
+            stop[0] = True
+            cv.notify_all()
     return out
 
 
@@ -285,12 +342,13 @@ def compare(local: Dict[str, Entry], remote_map: Dict[str, Entry], direction: st
 
 def preview(local_root: str, remote: core.Remote, remote_root: str, direction: str, skip_junk: bool = True,
             delete_extras: bool = False, cancel: Optional[threading.Event] = None,
-            progress: Optional[Callable[[str, int, int, str], None]] = None) -> List[SyncItem]:
+            progress: Optional[Callable[[str, int, int, str], None]] = None,
+            make_remote: Optional[Callable[[], core.Remote]] = None, workers: int = 1) -> List[SyncItem]:
     """List both sides and compare. `progress(side, folders, files, current)`."""
     lp = (lambda f, n, c: progress('PC', f, n, c)) if progress else None
     rp = (lambda f, n, c: progress('Server', f, n, c)) if progress else None
     lm = scan_local(local_root, skip_junk, cancel, lp)
-    rm = scan_remote(remote, remote_root, skip_junk, cancel, rp)
+    rm = scan_remote(remote, remote_root, skip_junk, cancel, rp, make_remote, workers)
     return compare(lm, rm, direction, remote, remote_root, delete_extras, cancel)
 
 
@@ -343,39 +401,42 @@ def apply(items: List[SyncItem], local_root: str, remote_root: str, make_remote:
     out = SyncSummary()
     remote_root = core.norm_remote(remote_root)
 
-    dels = [i for i in todo if i.action in ('delete_remote', 'delete_local')]
-    if dels:
-        remote = None
+    dels = [i for i in todo if i.action == 'delete_local']
+    for i in sorted(dels, key=lambda x: -x.rel.count('/')):
+        if cancel.is_set():
+            out.cancelled = True
+            return out
         try:
-            for i in sorted(dels, key=lambda x: -x.rel.count('/')):
-                if cancel.is_set():
-                    out.cancelled = True
-                    return out
-                try:
-                    if i.action == 'delete_local':
-                        p = os.path.join(local_root, *i.rel.split('/'))
-                        if os.path.isdir(p):
-                            shutil.rmtree(p)
-                        elif os.path.exists(p):
-                            os.remove(p)
-                    else:
-                        if remote is None:
-                            remote = make_remote()
-                            remote.connect()
-                        core.delete_tree(remote, core.rjoin(remote_root, i.rel), cancel, rep.log, i.is_dir)
-                    out.deleted += 1
-                    rep.log(f'DELETED {i.rel}')
-                except core.CancelledError:
-                    out.cancelled = True
-                    return out
-                except Exception as e:
-                    out.failed.append((i.rel, core.friendly_error(e, *host_desc)))
-        finally:
-            if remote is not None:
-                try:
-                    remote.close()
-                except Exception:
-                    pass
+            p = os.path.join(local_root, *i.rel.split('/'))
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+            elif os.path.exists(p):
+                os.remove(p)
+            out.deleted += 1
+            rep.log(f'DELETED {i.rel}')
+        except Exception as e:
+            out.failed.append((i.rel, core.friendly_error(e, *host_desc)))
+    dels = {core.rjoin(remote_root, i.rel): i for i in todo if i.action == 'delete_remote'}
+    if dels:
+        try:
+            r = core.delete_many(make_remote, [(p, i.is_dir) for p, i in dels.items()], rep, cancel, workers,
+                                 retries, host_desc)
+        except Exception as e:
+            msg = core.friendly_error(e, *host_desc)
+            out.failed += [(i.rel, msg) for i in dels.values()]
+        else:
+            if r.cancelled:
+                out.cancelled = True
+                return out
+            bad = {}
+            for path, msg in r.failed:               # may be a file deep inside a deleted folder
+                p = path.rstrip('/')
+                while p not in dels and p != '/':
+                    p = posixpath.dirname(p)
+                if p in dels:
+                    bad.setdefault(dels[p].rel, msg)
+            out.failed += list(bad.items())
+            out.deleted += len(dels) - len(bad)
 
     downs = [i for i in todo if i.action == 'download']
     for d in (i for i in downs if i.is_dir):

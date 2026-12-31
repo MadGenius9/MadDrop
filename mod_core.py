@@ -27,6 +27,7 @@ import os
 import posixpath
 import queue
 import re
+import select
 import socket
 import ssl
 import stat as stat_mod
@@ -63,6 +64,8 @@ SFTP_MAX_PACKET = 32768
 # parallel ranges for one big download when other connections are idle
 SEGMENT_MIN = 32 * 1024 * 1024
 SEGMENTS_MAX = 4
+# uploads: files this big get a connection of their own while the others send the small ones
+BIG_FILE = 4 * 1024 * 1024
 KNOWN_HOSTS_FILE_NAME = 'maddrop_known_hosts.json'
 MTIME_TOLERANCE = 2
 
@@ -477,8 +480,28 @@ class Remote:
         self._dirs_known = set()
         self.log = lambda m: None
 
-    def connect(self): raise NotImplementedError
+    def connect(self):
+        try:
+            self._login()
+        except (TrustError, FriendlyError):
+            raise
+        except Exception:
+            # the server may be full because of logins kept open for later: give them back, try again
+            if not POOL.drop(self.s):
+                raise
+            self._login()
+
+    def _login(self): raise NotImplementedError
     def close(self): raise NotImplementedError
+
+    def still_alive(self, ask: bool) -> bool:
+        """Can an idle connection still be used? ask=True costs one round trip."""
+        raise NotImplementedError
+
+    def park(self):
+        """Get ready to wait for the next job: finish what is pending, forget what may change."""
+        self._dirs_known.clear()
+        self.log = lambda m: None
 
     def kill(self):
         """Drop the connection immediately (called from another thread on Cancel)."""
@@ -712,7 +735,18 @@ class FtpOpError(ftplib.error_perm):
         return s
 
 
+# (host, port, user, tls) -> (FEAT reply, home folder): the 2nd, 3rd ... connection need not ask again
+_SERVER_INFO: Dict[tuple, Tuple[str, str]] = {}
 _EARLY_REFUSED = set()        # (host, port) of servers that want the data connection before the command
+
+
+def _no_delay(sock):
+    """Send small packets at once. By default TCP holds a small packet back while an earlier one is
+    unconfirmed (Nagle), so a command sent right behind another waited a whole round trip."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
 
 
 class _FtpLog:
@@ -844,6 +878,7 @@ class _FtpLog:
                 pass
             raise
         try:
+            conn = self._start_data(conn)
             resp = self.getresp()
             if resp[0] == '2':
                 resp = self.getresp()
@@ -859,6 +894,16 @@ class _FtpLog:
             raise
         size = ftplib.parse150(resp) if resp[:3] == '150' else None
         return conn, size
+
+    def _start_data(self, conn):
+        """The data connection is up, the server's reply to the command not read yet."""
+        _no_delay(conn)
+        return conn
+
+    def connect(self, *a, **k):
+        resp = super().connect(*a, **k)
+        _no_delay(self.sock)
+        return resp
 
     def ntransfercmd(self, cmd, rest=None):
         conn, size = self._open_data(cmd, rest)
@@ -887,17 +932,67 @@ class LoggedFTPTLS(_FtpLog, ftplib.FTP_TLS):
     (vsftpd require_ssl_reuse, FileZilla Server, ProFTPD) refuse data connections without it -
     plain Python ftplib does not do this, which is why some FTPS servers list nothing."""
 
+    def _wrap_data(self, conn):
+        return self.context.wrap_socket(conn, server_hostname=self.host, do_handshake_on_connect=False,
+                                        session=getattr(self.sock, 'session', None))
+
+    def _start_data(self, conn):
+        """Send the TLS hello now instead of after the server's "150": servers that only say 150 once
+        the data connection is there (vsftpd) would otherwise cost one more round trip."""
+        conn = super()._start_data(conn)
+        if self._prot_p:
+            conn = self._wrap_data(conn)
+            conn.settimeout(0)
+            try:
+                conn.do_handshake()
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                pass
+            conn.settimeout(self.timeout)
+        return conn
+
     def ntransfercmd(self, cmd, rest=None):
         conn, size = self._open_data(cmd, rest)
         if self._prot_p:
-            session = getattr(self.sock, 'session', None)
             try:
-                conn = self.context.wrap_socket(conn, server_hostname=self.host, session=session)
+                if not isinstance(conn, ssl.SSLSocket):       # the classic order (see _open_data)
+                    _no_delay(conn)
+                    conn = self._wrap_data(conn)
+                conn.do_handshake()
             except Exception:
                 conn.close()
                 raise
         self.data_sock = conn
         return conn, size
+
+    def storbinary(self, cmd, fp, blocksize=8192, callback=None, rest=None):
+        """ftplib's, except for the end of the upload: ftplib waits for the server's TLS goodbye, then
+        closes, then waits for the "226 complete". Here our goodbye and the end of the stream go out
+        together and only the 226 is waited for. The socket is closed after the 226: closing it with
+        unread bytes from the server (TLS session tickets) would reset it and lose the file's end."""
+        if not self._prot_p:
+            return super().storbinary(cmd, fp, blocksize, callback, rest)
+        self.voidcmd('TYPE I')
+        with self.transfercmd(cmd, rest) as conn:
+            while buf := fp.read(blocksize):
+                conn.sendall(buf)
+                if callback:
+                    callback(buf)
+            conn.settimeout(0)
+            while True:
+                try:
+                    conn.unwrap()
+                except ssl.SSLWantWriteError:
+                    if not select.select([], [conn], [], self.timeout)[1]:
+                        raise socket.timeout('timed out')
+                    continue
+                except ssl.SSLWantReadError:       # our goodbye is sent; the server's is not here yet
+                    pass
+                break
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass          # the server closed first; its reply says whether it has the file
+            return self.voidresp()
 
 
 def _mtime_unsupported(exc: BaseException) -> bool:
@@ -941,7 +1036,7 @@ class FtpRemote(Remote):
         self._home = '/'
         self._prefer_rel = False
 
-    def connect(self):
+    def _login(self):
         s = self.s
         if self.tls:
             ctx = ssl.create_default_context()
@@ -972,28 +1067,43 @@ class FtpRemote(Remote):
         ftp.set_pasv(True)
         self.ftp = ftp
         self._prefer_rel = False
-        try:
-            self._features = ftp.sendcmd('FEAT').upper()
-        except Exception:
-            self._features = ''
-        if 'UTF8' in self._features:
-            # FileZilla Server, IIS and others send names in their own codepage until asked
+        info_key = (s.host.lower(), s.port, s.username, self.tls)
+        known = _SERVER_INFO.get(info_key)
+        if known:
+            self._features = known[0]
+        else:
             try:
-                ftp.sendcmd('OPTS UTF8 ON')
+                self._features = ftp.sendcmd('FEAT').upper()
+            except Exception:
+                self._features = ''
+
+        def opts(cmd):
+            # servers with MFMT get commands sent back-to-back anyway (set_mtime_later): these
+            # then share the round trip of the TYPE I below
+            try:
+                if 'MFMT' in self._features:
+                    ftp.send_later(cmd)
+                else:
+                    ftp.sendcmd(cmd)
             except Exception:
                 pass
+        if 'UTF8' in self._features:
+            # FileZilla Server, IIS and others send names in their own codepage until asked
+            opts('OPTS UTF8 ON')
         self.preserves_mtime = 'MFMT' in self._features
         self._mlsd_ok = self._use_mlsd and 'MLST' in self._features
         if self._mlsd_ok:
-            try:
-                ftp.sendcmd('OPTS MLST type;size;modify;unix.mode;')
-            except Exception:
-                pass
+            opts('OPTS MLST type;size;modify;unix.mode;')
         self._binary()
-        try:
-            self._home = norm_remote(ftp.pwd())
-        except Exception:
-            self._home = '/'
+        if known:
+            self._home = known[1]
+        else:
+            try:
+                self._home = norm_remote(ftp.pwd())
+                if self._features:
+                    _SERVER_INFO[info_key] = (self._features, self._home)
+            except Exception:
+                self._home = '/'
         self.connected = True
 
     def close(self):
@@ -1008,6 +1118,22 @@ class FtpRemote(Remote):
                 except Exception:
                     pass
         self.ftp = None
+
+    def park(self):
+        self.ftp.drain()              # the last files' dates (their refusals still go to the old log)
+        self.ftp.cur_dir = None       # another connection may remove that folder meanwhile
+        super().park()
+
+    def still_alive(self, ask):
+        sk = self.ftp.sock
+        sk.settimeout(ALIVE_TIMEOUT)
+        try:
+            # nothing should be waiting: if there is, it is the server's goodbye
+            if select.select([sk], [], [], 0)[0]:
+                return False
+            return not ask or self.ftp.voidcmd('NOOP')[:1] == '2'
+        finally:
+            sk.settimeout(self.s.timeout)
 
     def pwd(self):
         return norm_remote(self.ftp.pwd())
@@ -1447,7 +1573,7 @@ class SftpRemote(Remote):
         self.client = None
         self.sftp = None
 
-    def connect(self):
+    def _login(self):
         if paramiko is None:
             raise FriendlyError("SFTP needs the 'paramiko' package. Run: pip install paramiko")
         s = self.s
@@ -1580,6 +1706,16 @@ class SftpRemote(Remote):
                     o.close()
             except Exception:
                 pass
+
+    def still_alive(self, ask):
+        if not self.client.is_active():
+            return False
+        ch = self.sftp.get_channel()
+        ch.settimeout(ALIVE_TIMEOUT)
+        try:
+            return not ask or bool(self.sftp.normalize('.'))
+        finally:
+            ch.settimeout(self.s.timeout)
 
     def pwd(self):
         return norm_remote(self.sftp.normalize('.'))
@@ -1755,6 +1891,154 @@ def make_remote(settings: ConnectionSettings) -> Remote:
     if proto == 'FTP':
         return FtpRemote(settings, tls=False)
     raise FriendlyError(f'Unknown protocol: {settings.protocol}')
+
+
+# ------------------------------------------------------------ connections kept open between jobs
+POOL_IDLE = 120.0          # seconds an unused connection stays logged in
+ALIVE_TIMEOUT = 4.0        # ... and how long to wait for its answer before logging in afresh
+
+
+class ConnectionPool:
+    """Logged-in connections left by finished jobs. Logging in costs about nine round trips, and some
+    hosts add a delay of their own; the next transfer to the same server skips all that."""
+
+    def __init__(self):
+        self._lk = threading.Lock()
+        self._idle = []            # (time parked, settings, remote), oldest first
+        self._reaping = False
+
+    @staticmethod
+    def _discard(remotes):
+        for r in remotes:
+            try:
+                sk = getattr(getattr(r, 'ftp', None), 'sock', None)
+                if sk is not None:
+                    sk.settimeout(ALIVE_TIMEOUT)
+                r.close()
+            except Exception:
+                pass
+
+    def _pop(self, match) -> list:
+        with self._lk:
+            out = [e for e in self._idle if match(e)]
+            self._idle = [e for e in self._idle if not match(e)]
+        return [e[2] for e in out]
+
+    def give(self, remote: Remote):
+        """Keep a connection in good order for later; one that is not is closed."""
+        try:
+            remote.park()
+        except Exception:
+            self._discard([remote])
+            return
+        with self._lk:
+            entry = (time.monotonic(), dataclasses.replace(remote.s), remote)
+            full = sum(e[1] == entry[1] for e in self._idle) >= MAX_WORKERS
+            if not full:
+                self._idle.append(entry)
+                if not self._reaping:
+                    self._reaping = True
+                    threading.Thread(target=self._reap, daemon=True, name='maddrop-idle').start()
+        if full:
+            self._discard([remote])
+
+    def take(self, settings: ConnectionSettings) -> Optional[Remote]:
+        """A connection that still works, or None. When one turns out dead, the others for that
+        server most likely are too (sleep, a network change): none of them is tried."""
+        with self._lk:
+            entry = next((e for e in reversed(self._idle) if e[1] == settings), None)
+            if entry is None:
+                return None
+            self._idle.remove(entry)
+        t, _, remote = entry
+        try:
+            if remote.still_alive(ask=time.monotonic() - t > 5):
+                return remote
+        except Exception:
+            pass
+        for r in [remote] + self._pop(lambda e: e[1] == settings):
+            r.kill()
+        return None
+
+    def drop(self, settings: ConnectionSettings) -> int:
+        """Log out every idle connection to this server. Returns how many there were."""
+        where = (settings.host.lower(), settings.port)
+        gone = self._pop(lambda e: (e[1].host.lower(), e[1].port) == where)
+        self._discard(gone)
+        return len(gone)
+
+    def _reap(self):
+        while True:
+            time.sleep(min(5.0, POOL_IDLE / 4))
+            old = time.monotonic() - POOL_IDLE
+            self._discard(self._pop(lambda e: e[0] < old))
+            with self._lk:
+                if not self._idle:
+                    self._reaping = False
+                    return
+
+
+POOL = ConnectionPool()
+
+
+class PooledRemote:
+    """A Remote whose connect() takes an idle connection when there is one, and whose close() leaves
+    it for the next job. Everything else goes to the real Remote. After any error that could leave
+    an unread reply or a half-sent file behind, close() really closes."""
+
+    def __init__(self, settings: ConnectionSettings):
+        self.__dict__.update(_r=make_remote(settings), _dirty=False)
+
+    def __getattr__(self, name):
+        v = getattr(self._r, name)
+        if not callable(v) or name == 'log':
+            return v
+
+        def call(*a, **k):
+            if name in ('read_range', 'download_range') and isinstance(self._r, FtpRemote):
+                self.__dict__['_dirty'] = True         # these may stop in the middle of a file
+            try:
+                return v(*a, **k)
+            except BaseException as e:
+                if not self._harmless(e):
+                    self.__dict__['_dirty'] = True
+                raise
+        return call
+
+    def __setattr__(self, name, value):
+        setattr(self._r, name, value)
+
+    def _harmless(self, e) -> bool:
+        """The server just said no to one command."""
+        if isinstance(self._r, FtpRemote):
+            return isinstance(e, ftplib.error_perm) and _reply_code(e) not in ('530', '532')
+        return isinstance(e, OSError) and not isinstance(e, (socket.timeout, ConnectionError))
+
+    def _swap(self, remote):
+        remote.log = self._r.log
+        self.__dict__.update(_r=remote, _dirty=False)
+
+    def connect(self):
+        if self._r.connected:
+            return
+        idle = POOL.take(self._r.s)
+        if idle is not None:
+            self._swap(idle)
+            self._r.log('Using a connection that is still open.')
+            return
+        self._r.connect()
+        self.__dict__['_dirty'] = False
+
+    def close(self):
+        r = self._r
+        if r.connected and not self._dirty:
+            self._swap(make_remote(r.s))
+            POOL.give(r)
+        else:
+            r.close()
+
+    def kill(self):
+        self._r.kill()
 
 
 def test_connection(settings: ConnectionSettings) -> Tuple[bool, str]:
@@ -1997,6 +2281,14 @@ class _DirTask:
         self.remote = remote
 
 
+class _ListTask:
+    """Download: a server folder still to be listed."""
+    __slots__ = ('remote', 'local', 'rel')
+
+    def __init__(self, remote, local, rel):
+        self.remote, self.local, self.rel = remote, local, rel
+
+
 class _Engine:
     """
     Shared machinery for Uploader and Downloader.
@@ -2008,6 +2300,7 @@ class _Engine:
     and are dropped quietly if the server refuses more logins.
     """
     scan_needs_conn = False
+    big_lane = False              # keep one connection on the big files while small ones wait
 
     def __init__(self, make_remote_fn: Callable[[], Remote], reporter: Optional[Reporter] = None,
                  cancel: Optional[threading.Event] = None, retries: int = 3, retry_delay: float = 1.0,
@@ -2035,6 +2328,10 @@ class _Engine:
 
     def _reset(self):
         self.q = collections.deque()
+        self.big = collections.deque()    # big files, when big_lane is on
+        self.big_busy = 0                 # ... and how many are being sent now
+        self.lists_open = 0               # download: folders found but not listed yet
+        self.roots_done = False
         self.scan_finished = False
         self.stop = False
         self.cancel_hit = False
@@ -2083,7 +2380,7 @@ class _Engine:
                 lost = True
             else:
                 lost = False
-                self.q.append(task)
+                (self.big if self._is_big(task) else self.q).append(task)
                 self.cv.notify()
         if lost:
             self._not_attempted([task])
@@ -2114,6 +2411,9 @@ class _Engine:
             extra = ' Left out as junk: ' + ', '.join(f'{n} x{c}' for n, c in self.junk_names.most_common(6)) + '.'
         self.rep.log(f'Scan finished: {self.scan_folders} folder(s), {self.scan_files} file(s) found.{extra}')
 
+    def _is_big(self, task) -> bool:
+        return self.big_lane and self.workers > 1 and getattr(task, 'size', 0) >= BIG_FILE
+
     def _take(self, block: bool = True):
         """Next task, or None when there will never be another (or we were told to stop).
         The caller must _release() every task it gets. While another worker still holds a task,
@@ -2123,14 +2423,21 @@ class _Engine:
             while True:
                 if self.stop or self.cancel.is_set():
                     return None
-                if self.q:
+                if self.q or self.big:
+                    # Small files wait on round trips, big ones on bandwidth: sent side by side they
+                    # hardly slow each other down. So one connection always has a big file (when
+                    # there is one), and the rest join in once the small files are gone.
                     self.holding += 1
-                    return self.q.popleft()
+                    task = (self.big if self.big and not (self.big_busy and self.q) else self.q).popleft()
+                    self.big_busy += self._is_big(task)
+                    return task
                 if self._deferred:
                     # files set aside while a conflict dialog was open
                     if not self._ask_lock.locked() or self._sticky:
                         self.holding += 1
-                        return self._deferred.popleft()
+                        task = self._deferred.popleft()
+                        self.big_busy += self._is_big(task)
+                        return task
                     if not block:
                         return None
                     self.cv.wait(0.1)
@@ -2139,9 +2446,10 @@ class _Engine:
                     return None
                 self.cv.wait(0.1)
 
-    def _release(self):
+    def _release(self, task):
         with self.cv:
             self.holding -= 1
+            self.big_busy -= self._is_big(task)
             self.cv.notify_all()
 
     def _defer(self, task):
@@ -2170,8 +2478,9 @@ class _Engine:
             self.stop = True
             self.res.stopped_early = 'The connection to the server keeps dropping.'
             self.rep.log('Connection keeps failing - stopping. Use Retry failed once the server is reachable.')
-            rest = list(self.q)
+            rest = list(self.q) + list(self.big)
             self.q.clear()
+            self.big.clear()
             self.cv.notify_all()
         remaining_tasks_cb(rest)
 
@@ -2242,8 +2551,9 @@ class _Engine:
             # Nothing may be left behind unreported: a task still queued here was never done
             # (every connection that could take it had gone) - count it as failed, not as done.
             with self.cv:
-                left = list(self.q) + list(self._deferred)
+                left = list(self.q) + list(self.big) + list(self._deferred)
                 self.q.clear()
+                self.big.clear()
                 self._deferred.clear()
             left = [t for t in left if not isinstance(t, _DirTask)]
             if left:
@@ -2327,7 +2637,7 @@ class _Engine:
                             return
                     self._process(conn, task)
                 finally:
-                    self._release()
+                    self._release(task)
         finally:
             if counted:
                 self._live(-1)
@@ -2445,6 +2755,7 @@ class Uploader(_Engine):
                     sync+delete_extra. If missing, nothing is ever deleted.
     """
     scan_needs_conn = False
+    big_lane = True
 
     def __init__(self, make_remote_fn: Callable[[], Remote], reporter: Optional[Reporter] = None,
                  cancel: Optional[threading.Event] = None, sync: bool = False, delete_extra: bool = False,
@@ -3384,52 +3695,63 @@ class Downloader(_Engine):
         super().__init__(make_remote_fn, reporter, cancel, retries, retry_delay, host_desc, workers, skip_junk,
                          keep_open, conflict_mode, on_conflict)
 
-    def _scan_remote_dir(self, conn: _Conn, rpath: str, lpath: str, rel: str):
+    def _queue_dir(self, rpath: str, lpath: str, rel: str):
+        """A server folder to list: goes to the FRONT of the queue, so whichever connection is free
+        next lists it. (One connection walking the whole tree alone kept the others waiting: every
+        folder costs three round trips.)"""
+        with self.cv:
+            self.lists_open += 1
+            self.q.appendleft(_ListTask(rpath, lpath, rel))
+            self.cv.notify()
+
+    def _scan_finish(self):
+        """The scan is over when the chosen items are all queued AND no folder is left to list."""
+        with self.cv:
+            self.roots_done = True
+            if self.lists_open or self.scan_finished:
+                return
+        super()._scan_finish()
+
+    def _list_dir(self, conn: _Conn, d: _ListTask):
+        """List one server folder: queue its files, and its subfolders for listing."""
         res = self.res
-        skip = self._skip_junk
-        stack = [(rpath, lpath, rel)]
-        while stack:
-            rp, lp, rl = stack.pop()
-            if self.cancel.is_set():
-                raise CancelledError()
-            try:
-                os.makedirs(lp, exist_ok=True)
-            except OSError as e:
-                with self.lk:
-                    res.failed.append((rl + '/', f'Could not create the folder {lp}: {e}'))
-                continue
+        rp, lp, rl = d.remote, d.local, d.rel
+        try:
+            os.makedirs(lp, exist_ok=True)
+        except OSError as e:
             with self.lk:
-                res.folders += 1
-                self.scan_folders += 1
-            self._scan_tick(rl, force=False)
-            try:
-                entries = conn.retry('List ' + rp, lambda rp=rp: conn.remote.listdir(rp))
-            except CancelledError:
+                res.failed.append((rl + '/', f'Could not create the folder {lp}: {e}'))
+            return
+        with self.lk:
+            res.folders += 1
+            self.scan_folders += 1
+        self._scan_tick(rl, force=False)
+        try:
+            entries = conn.retry('List ' + rp, lambda: conn.remote.listdir(rp))
+        except CancelledError:
+            raise
+        except Exception as e:
+            if is_fatal_connect_error(e):
                 raise
-            except Exception as e:
-                if is_fatal_connect_error(e):
-                    raise
-                msg = self._fe(e)
-                with self.lk:
-                    res.failed.append((rl + '/', msg))
-                self.rep.log(f'FAILED to list folder {rp}: {msg}')
-                yield None
+            msg = self._fe(e)
+            with self.lk:
+                res.failed.append((rl + '/', msg))
+            self.rep.log(f'FAILED to list folder {rp}: {msg}')
+            return
+        subdirs = []
+        for e in sorted(entries, key=lambda x: x.name.lower()):
+            if _is_junk(e.name, self._skip_junk):
+                self._note_junk(e.name)
                 continue
-            subdirs = []
-            for e in sorted(entries, key=lambda x: x.name.lower()):
-                if _is_junk(e.name, skip):
-                    self._note_junk(e.name)
-                    continue
-                if e.is_dir:
-                    subdirs.append(e)
-                else:
-                    t = DownTask(rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), e.size or 0, rl + '/' + e.name,
-                                 e.mtime)
-                    self._found(t, t.size, t.rel)
-            for e in reversed(subdirs):
-                stack.append((rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), rl + '/' + e.name))
-            self._scan_tick(rl)
-            yield None
+            if e.is_dir:
+                subdirs.append(e)
+            else:
+                t = DownTask(rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), e.size or 0, rl + '/' + e.name,
+                             e.mtime)
+                self._found(t, t.size, t.rel)
+        for e in reversed(subdirs):
+            self._queue_dir(rjoin(rp, e.name), os.path.join(lp, local_name(e.name)), rl + '/' + e.name)
+        self._scan_tick(rl)
 
     def _scan_items(self, conn: _Conn, items, local_dir: str):
         res = self.res
@@ -3447,7 +3769,8 @@ class Downloader(_Engine):
                     continue
                 is_dir, size = st.is_dir, st.size
             if is_dir:
-                yield from self._scan_remote_dir(conn, rpath, os.path.join(local_dir, local_name(name)), name)
+                self._queue_dir(rpath, os.path.join(local_dir, local_name(name)), name)
+                yield None
             else:
                 t = DownTask(rpath, os.path.join(local_dir, local_name(name)), size or 0, name, mt)
                 self._found(t, t.size, t.rel)
@@ -3518,7 +3841,15 @@ class Downloader(_Engine):
             return False
         return abs(int(st.st_mtime) - t.mtime) <= MTIME_TOLERANCE
 
-    def _process(self, conn: _Conn, t: DownTask):
+    def _process(self, conn: _Conn, t):
+        if isinstance(t, _ListTask):
+            self._list_dir(conn, t)
+            with self.lk:
+                self.lists_open -= 1
+                last = self.lists_open == 0 and self.roots_done
+            if last:
+                self._scan_finish()
+            return
         res = self.res
         got = [0]
         try:
@@ -3599,8 +3930,7 @@ class Downloader(_Engine):
                     self.bytes_total -= t.size
                     self.scan_files -= 1
                 self.rep.file_event(t.rel, 'skipped', 0)
-                for _ in self._scan_remote_dir(conn, t.remote, t.local, t.rel):
-                    pass
+                self._queue_dir(t.remote, t.local, t.rel)
                 return
             msg = self._fe(e)
             with self.lk:
@@ -3614,6 +3944,10 @@ class Downloader(_Engine):
     def _not_attempted(self, tasks):
         res = self.res
         for t in tasks:
+            if isinstance(t, _ListTask):
+                with self.lk:
+                    res.failed.append((t.rel + '/', 'Not attempted (connection lost)'))
+                continue
             with self.lk:
                 res.failed.append((t.rel, 'Not attempted (connection lost)'))
                 res.failed_tasks.append(t)
