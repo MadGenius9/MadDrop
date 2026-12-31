@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.2.1
+- **Update now** installs the update and restarts MadDrop without extra windows. Before, it could
+  stop at an empty black window. If you have 3.1 or 3.2, install this version by hand once: download
+  MadDrop-Windows.zip, close MadDrop, and unzip it over your MadDrop folder or into a new one.
+- If the new files cannot be copied in, MadDrop opens the download page.
+
 ## 3.2
 - **Faster FTP and FTPS:**
   - Each uploaded file needs fewer round trips.
