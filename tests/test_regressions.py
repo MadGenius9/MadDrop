@@ -11,6 +11,7 @@ import errno
 import ftplib
 import json
 import os
+import select
 import shutil
 import socket
 import sys
@@ -799,11 +800,27 @@ strict_auth = DummyAuthorizer()
 strict_auth.add_user('u', 'p', ROOT, perm='elradfmwMT')
 
 
+def no_data_connection(h) -> bool:
+    """Has the client not opened the data connection yet? One that is open but that pyftpdlib has not
+    accepted yet counts as open (else a busy PC gets a 425 for the right order too)."""
+    acc = h._dtp_acceptor
+    return h.data_channel is None and not (acc is not None and select.select([acc.socket], [], [], 0)[0])
+
+
+_create_connection = socket.create_connection
+
+
+def slow_create_connection(*a, **k):
+    """Connecting takes a moment, as on a network: a command sent before it always arrives first."""
+    time.sleep(0.03)
+    return _create_connection(*a, **k)
+
+
 class StrictOrder(FTPHandler):
     refused = []
 
     def ftp_STOR(self, file, mode='w'):
-        if self.data_channel is None:
+        if no_data_connection(self):
             StrictOrder.refused.append(file)
             self._shutdown_connecting_dtp()
             self.respond('425 Open the data connection first.')
@@ -829,6 +846,7 @@ def _spy_open(self, cmd, rest=None):
 
 
 core._FtpLog._open_data = _spy_open
+socket.create_connection = slow_create_connection
 res = core.Uploader(lambda: core.make_remote(SS), rep16, workers=3, retry_delay=0.1).run([pc16], '/')
 check('a server that wants the old order: MadDrop switches back and every file arrives',
       not res.failed and len(os.listdir(srv_path('Fast'))) == 12, (res.summary(), len(StrictOrder.refused)))
@@ -837,6 +855,7 @@ orders.clear()
 shutil.rmtree(srv_path('Fast'), ignore_errors=True)
 core.Uploader(lambda: core.make_remote(SS), Logs(), workers=3, retry_delay=0.1).run([pc16], '/')
 core._FtpLog._open_data = _orig_open
+socket.create_connection = _create_connection
 check('... and remembers it for every connection to that server (no new-order attempts afterwards)',
       ('127.0.0.1', SS.port) in core._EARLY_REFUSED and 0 < first_run_early <= 3 and not any(orders),
       (first_run_early, sum(orders)))
@@ -1123,7 +1142,7 @@ class StrictOrderTLS(TLS_FTPHandler):
     """Wants the data connection before the command, like StrictOrder."""
 
     def ftp_STOR(self, file, mode='w'):
-        if self.data_channel is None:
+        if no_data_connection(self):
             self._shutdown_connecting_dtp()
             self.respond('425 Open the data connection first.')
             return
@@ -1131,6 +1150,7 @@ class StrictOrderTLS(TLS_FTPHandler):
 
 
 core.TRUST = core.TrustStore(Path(D) / 'known.json')
+socket.create_connection = slow_create_connection
 for label, base in (('FTPS', TLS_FTPHandler), ('FTPS, server wanting the classic order', StrictOrderTLS)):
     tls_srv = ThreadedFTPServer(('127.0.0.1', 0), type('HT', (base,), {
         'authorizer': auth, 'certfile': pem, 'tls_control_required': True, 'tls_data_required': True,
@@ -1148,11 +1168,12 @@ for label, base in (('FTPS', TLS_FTPHandler), ('FTPS, server wanting the classic
     res = core.Uploader(lambda: core.make_remote(ST), Logs(), workers=3, retry_delay=0.1).run([pc20], '/')
     back = core.Downloader(lambda: core.make_remote(ST), Logs(), workers=3, retry_delay=0.1).run(
         [('/' + top, True, 0)], os.path.join(D, 'tls_back'))
-    same = [n for n in os.listdir(pc20) if read(os.path.join(pc20, n)) == read(srv_path(top, n))
+    same = [n for n in os.listdir(pc20) if f'{top}/{n}' in res.uploaded and f'{top}/{n}' in back.downloaded
+            and read(os.path.join(pc20, n)) == read(srv_path(top, n))
             == read(os.path.join(D, 'tls_back', top, n))]
     check(f'{label}: uploads and downloads of every size are byte-identical',
           len(same) == 7 and not res.failed and not back.failed, (sorted(same), res.failed, back.failed))
-r = core.make_remote(core.ConnectionSettings('FTPS', '127.0.0.1', ST.port, 'u', 'p'))
+r = core.make_remote(ST)
 r.connect()
 refusals = 0
 for _ in range(2):
@@ -1165,6 +1186,7 @@ check('FTPS: after a refused upload the connection carries on in step',
       refusals == 2 and read(srv_path(top, 'after.bin')) == read(os.path.join(pc20, '16385.bin'))
       and r.pwd() == '/', refusals)
 r.close()
+socket.create_connection = _create_connection
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
