@@ -12,7 +12,7 @@ import time
 
 CODE = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CSC = r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-D = tempfile.mkdtemp(prefix='maddrop upd 100% ')      # spaces and a percent sign, on purpose
+D = tempfile.mkdtemp(prefix='maddrop_upd_' if len(sys.argv) > 1 else 'maddrop upd 100% ')      # spaces and a percent sign, on purpose
 HERE = os.path.join(D, 'Mad Drop')
 NEW = os.path.join(D, 'work', 'new', 'MadDrop')
 MARK = os.path.join(D, 'started.txt')
@@ -63,7 +63,7 @@ os.makedirs(NEW)
 subprocess.run([CSC, '/nologo', '/target:winexe', '/out:' + os.path.join(NEW, 'MadDrop.exe'),
                 os.path.join(D, 'app.cs')], check=True)
 write(os.path.join(NEW, '_internal', 'lib.txt'), 'new')
-write(os.path.join(HERE, '_internal', 'lib.txt'), 'old')
+write(os.path.join(HERE, '_internal', 'lib.txt'), 'old version')
 write(os.path.join(HERE, 'MadDrop.exe'), 'old')
 write(os.path.join(HERE, 'my_sites.json'), 'keep')
 write(os.path.join(D, 'old_app.py'), f'''import sys, time
@@ -78,7 +78,11 @@ before = console_windows()
 seen = set()
 subprocess.Popen([os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'), os.path.join(D, 'old_app.py')])
 end = time.time() + 40
+shown = set()
 while time.time() < end and not read(MARK):
+    for w in sorted((console_windows() - before) - shown):
+        shown.add(w)
+        print(f'  {40 - (end - time.time()):5.1f}s window: {w[1]}', flush=True)
     seen |= console_windows() - before
     time.sleep(0.02)
 time.sleep(1)
