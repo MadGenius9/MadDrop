@@ -105,18 +105,43 @@ def download_and_unpack(info: dict, progress: Callable[[int, int], None] = lambd
 
 def install_and_restart(new_folder: str):
     """Hand over to a batch file that waits for this process to end, copies the new files in and
-    restarts MadDrop. The caller closes the window right after this returns."""
+    restarts MadDrop. The caller closes the window right after this returns. If the copy fails, the
+    batch file opens the download page as well."""
     here = os.path.dirname(os.path.abspath(sys.executable))
     exe = os.path.join(here, EXE_NAME)
     pid = os.getpid()
-    bat = os.path.join(os.path.dirname(new_folder), 'install_update.bat')
-    with open(bat, 'w', encoding='utf-8') as fh:
+    work = os.path.dirname(new_folder)
+    bat = os.path.join(work, 'install_update.bat')
+    found = os.path.join(work, 'running.txt')
+
+    def q(path: str) -> str:
+        return '"' + path.replace('%', '%%') + '"'
+
+    # No pipes and no `timeout`: both need a working console input, which a hidden script may lack.
+    with open(bat, 'w', encoding='utf-8', newline='') as fh:
         fh.write('@echo off\r\n'
                  'chcp 65001 >nul\r\n'
+                 'set tries=0\r\n'
                  ':wait\r\n'
-                 f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
-                 f'robocopy "{new_folder}" "{here}" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul\r\n'
-                 f'start "" "{exe}"\r\n'
+                 f'tasklist /NH /FI "PID eq {pid}" >{q(found)} 2>nul\r\n'
+                 f'findstr /C:" {pid} " {q(found)} >nul || goto copy\r\n'
+                 'set /a tries+=1\r\n'
+                 f'if %tries% equ 30 taskkill /F /FI "PID eq {pid}" /FI "IMAGENAME eq {EXE_NAME}" >nul 2>nul\r\n'
+                 'if %tries% geq 40 goto failed\r\n'
+                 'ping -n 2 127.0.0.1 >nul\r\n'
+                 'goto wait\r\n'
+                 ':copy\r\n'
+                 f'robocopy {q(new_folder)} {q(here)} /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul\r\n'
+                 'if errorlevel 8 goto failed\r\n'
+                 'goto start\r\n'
+                 ':failed\r\n'
+                 f'start "" "https://github.com/{REPO}/releases/latest"\r\n'
+                 ':start\r\n'
+                 f'start "" {q(exe)}\r\n'
                  'del "%~f0"\r\n')
-    flags = 0x08000000 | 0x00000008   # CREATE_NO_WINDOW | DETACHED_PROCESS
-    subprocess.Popen(['cmd.exe', '/c', bat], creationflags=flags, close_fds=True)
+    # CREATE_NO_WINDOW alone: with DETACHED_PROCESS the script has no console, so Windows opens a
+    # visible one for each command in it, and `find` waited there for input for ever.
+    # The reset tells the restarted program that it is a new copy, not a child of this one.
+    subprocess.Popen(['cmd.exe', '/d', '/c', bat], creationflags=0x08000000, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     cwd=work, env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
