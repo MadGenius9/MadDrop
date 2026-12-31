@@ -1,7 +1,7 @@
 # MadDrop
 
 Fast FTP / FTPS / SFTP file transfer for Windows, made for game servers (7 Days to Die mods and friends).
-MadDrop 3.1 is the next version of ModDrop 3.0.
+MadDrop is the next version of ModDrop 3.0.
 
 ## What it does
 
