@@ -576,7 +576,7 @@ check('(without it, the same cancel leaves the server with no config at all)',
 
 
 class NoRenameOver(core.FtpRemote):
-    """Like IIS / FileZilla Server: RNTO onto an existing file is refused."""
+    """Like IIS: RNTO onto an existing file is refused."""
     def rename(self, old, new):
         if os.path.exists(srv_path(*new.strip('/').split('/'))):
             raise ftplib.error_perm('553 File exists.')
@@ -960,7 +960,7 @@ check('delete: Cancel stops it part-way, and says so', res.cancelled and 0 < rem
 # ------------------------------------------------------------- 18. scripts refused in binary mode
 class NoBinaryScripts(FTPHandler):
     """Like some game hosts: .bat / .sh refused in binary mode ("550 Access denied"), accepted in
-    text mode (which is how FileZilla sends them)."""
+    text mode (which is how many FTP programs send them)."""
     refused = []
 
     def ftp_STOR(self, file, mode='w'):
@@ -987,8 +987,8 @@ logs18 = Logs()
 res = core.Uploader(lambda: core.make_remote(SB), logs18, workers=2).run([os.path.dirname(pc18)], '/')
 got = lambda n: read(srv_path('MadColony', 'Source', n)) if os.path.exists(srv_path('MadColony', 'Source', n)) else None
 # (text mode lets the SERVER store line ends its own way: this Linux test server keeps LF, a
-# Windows host keeps CRLF - the same as with FileZilla)
-check('scripts the server refuses in binary mode are sent in text mode, like FileZilla',
+# Windows host keeps CRLF)
+check('scripts the server refuses in binary mode are sent in text mode',
       got('build.bat') is not None and got('build.bat').replace(b'\r\n', b'\n') == bat.replace(b'\r\n', b'\n')
       and got('build.sh') == sh, (res.failed, (got('build.bat') or b'')[:40]))
 check('... other files still go in binary mode, untouched', got('Mod.cs') == b'class Mod {}\n'
@@ -1326,6 +1326,16 @@ steps = [r.stat('/Saves/none.xml'), r.is_dir('/Saves'), r.is_dir('/Saves/admin.x
 r.close()
 check('... and every answer still belongs to its own command',
       steps[0] is None and steps[1:4] == [True, False, 20] and steps[4] == ['admin.xml'], steps)
+
+# importing the sitemanager.xml of another FTP program
+sm = again.import_sitemanager('<X><Servers><Folder>Games<Server><Host>h.example</Host><Port>2121</Port>'
+                              '<Protocol>0</Protocol><User>u</User><Pass encoding="base64">cHc=</Pass>'
+                              '<Logontype>1</Logontype><Name>Imported one</Name><RemoteDir>1 0 4 Mods</RemoteDir>'
+                              '</Server></Folder></Servers></X>')
+prof = again.data['profiles'].get('Imported one', {})
+check('sites from another FTP program are imported with folder and password',
+      sm.added == ['Imported one'] and prof.get('folder') == 'Imported sites/Games' and prof.get('port') == 2121
+      and prof.get('remote_dir') == '/Mods' and again.password('Imported one') == 'pw', (sm, prof))
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)

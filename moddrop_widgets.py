@@ -620,7 +620,7 @@ def apply_tree_style(app, mode: str):
         # before the zebra stripes: drop target > hover > compare colours > stripes
         pane.tree.tag_configure('drop', background=c['drop'], foreground=c['drop_fg'])
         pane.tree.tag_configure('hover', background='#1d2420' if dark else '#eaf0ea')
-        # directory compare (FileZilla colours): only on this side / size differs / newer here
+        # directory compare (row colours): only on this side / size differs / newer here
         pane.tree.tag_configure('cmp_only', background='#3b3512' if dark else '#fff3bf')
         pane.tree.tag_configure('cmp_diff', background='#45201f' if dark else '#ffdcdc')
         pane.tree.tag_configure('cmp_newer', background='#173d22' if dark else '#d3f9d8')

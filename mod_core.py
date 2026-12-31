@@ -45,7 +45,7 @@ except Exception:
     paramiko = None
 
 APP_NAME = 'MadDrop'
-APP_VERSION = '3.1'
+APP_VERSION = '3.2'
 DEFAULT_PORTS = {'SFTP': 22, 'FTP': 21, 'FTPS': 21}
 PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
@@ -521,8 +521,8 @@ class Remote:
 
     def replace(self, src: str, dst: str, backup: Optional[str] = None):
         """Rename src to dst, replacing dst if it exists, without ever leaving dst's name empty
-        while the old file is gone. Servers whose rename refuses an existing target (IIS,
-        FileZilla Server): dst is first renamed aside to `backup` (never deleted), src is moved
+        while the old file is gone. Servers whose rename refuses an existing target (IIS
+        and others): dst is first renamed aside to `backup` (never deleted), src is moved
         in, and only then is the backup removed. If moving src in fails, the backup is renamed
         back at once; if even that is impossible (the connection died), the backup is still on
         the server under its own name - Uploader puts it back on a fresh connection."""
@@ -924,8 +924,8 @@ class _FtpLog:
         return conn, size
 
     def retrlines(self, cmd, callback=None):
-        """LIST / MLSD without ftplib's 'TYPE A' first: listings read fine in binary mode (it is
-        what FileZilla does), and switching to ASCII and back to binary for the next transfer
+        """LIST / MLSD without ftplib's 'TYPE A' first: listings read fine in binary mode,
+        and switching to ASCII and back to binary for the next transfer
         cost two round trips per folder."""
         self._list_binary = True
         try:
@@ -942,7 +942,7 @@ class LoggedFTP(_FtpLog, ftplib.FTP):
 
 class LoggedFTPTLS(_FtpLog, ftplib.FTP_TLS):
     """FTPS whose data connections resume the control connection's TLS session. Many servers
-    (vsftpd require_ssl_reuse, FileZilla Server, ProFTPD) refuse data connections without it -
+    (vsftpd require_ssl_reuse, ProFTPD) refuse data connections without it -
     plain Python ftplib does not do this, which is why some FTPS servers list nothing."""
 
     def _wrap_data(self, conn):
@@ -1101,7 +1101,7 @@ class FtpRemote(Remote):
             except Exception:
                 pass
         if 'UTF8' in self._features:
-            # FileZilla Server, IIS and others send names in their own codepage until asked
+            # IIS and others send names in their own codepage until asked
             opts('OPTS UTF8 ON')
         self.preserves_mtime = 'MFMT' in self._features
         self._mlsd_ok = self._use_mlsd and 'MLST' in self._features
@@ -1455,12 +1455,12 @@ class FtpRemote(Remote):
             self._op('STOR', remote, go)
         except FtpOpError as e:
             # Some game-host servers refuse script files (.bat, .sh ...) sent in binary mode but take
-            # them in text mode - which is how FileZilla ("Auto" transfer type) sends those. A text
+            # them in text mode, which is how many FTP programs send those. A text
             # file the server refused gets one more try that way.
             if offset or _reply_code(e) != '550' or not _looks_text(local):
                 raise
             self.log(f'The server refused {posixpath.basename(remote)} in binary mode ({e.reply}); sending it in '
-                     f'text mode, as FileZilla does for this kind of file.')
+                     f'text mode instead.')
 
             def go_text(p):
                 try:

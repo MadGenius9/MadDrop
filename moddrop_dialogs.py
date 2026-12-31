@@ -169,9 +169,9 @@ class SiteManagerDialog(BigDialog):
         self.tree.bind('<Delete>', lambda e: self.delete())
         foot = ctk.CTkFrame(left, fg_color='transparent')
         foot.grid(row=2, column=0, sticky='ew', padx=12, pady=(4, 14))
-        self.import_btn = plain_btn(foot, app, 'Import from FileZilla…', self.import_filezilla)
+        self.import_btn = plain_btn(foot, app, 'Import from another FTP program…', self.import_sitemanager)
         self.import_btn.pack(fill='x')
-        Tooltip(self.import_btn, "Pick FileZilla's sitemanager.xml (folder: %APPDATA%\\FileZilla). "
+        Tooltip(self.import_btn, 'Pick the sitemanager.xml of your other FTP program (its folder is in %APPDATA%). '
                                  'Hosts, users, folders and passwords come across.')
         self.import_md_btn = plain_btn(foot, app, 'Import from MadDrop…', self.import_maddrop)
         self.import_md_btn.pack(fill='x', pady=(6, 0))
@@ -448,12 +448,11 @@ class SiteManagerDialog(BigDialog):
         self.close()
         self.app.connect_site(name, password=pw, new_tab=getattr(self, 'new_tab', False))
 
-    def import_filezilla(self):
+    def import_sitemanager(self):
         path = filedialog.askopenfilename(
-            parent=self, title="Choose FileZilla's sitemanager.xml",
-            initialdir=os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'FileZilla')
-            if os.path.isdir(os.path.join(os.environ.get('APPDATA', ''), 'FileZilla')) else os.path.expanduser('~'),
-            filetypes=[('FileZilla sites', 'sitemanager.xml *.xml'), ('All files', '*.*')])
+            parent=self, title='Choose a sitemanager.xml',
+            initialdir=os.environ.get('APPDATA') or os.path.expanduser('~'),
+            filetypes=[('Saved sites', 'sitemanager.xml *.xml'), ('All files', '*.*')])
         if not path:
             return
         self.import_from(path)
@@ -496,14 +495,14 @@ class SiteManagerDialog(BigDialog):
         try:
             if self.store.vault.uses_master and not self.store.vault.unlocked:
                 self.app.ensure_vault(create=True)
-            res = self.store.import_filezilla(path)
+            res = self.store.import_sitemanager(path)
         except Exception as e:
             self.msg.configure(text=f'Could not read that file: {e}', text_color=th.DANGER)
             return None
         self.app._refresh_profiles()
         self.refresh(res.added[0] if res.added else None)
         extra = f' {len(res.skipped)} not imported: ' + '; '.join(res.skipped[:3]) if res.skipped else ''
-        self._keep_msg = (f'Imported {len(res.added)} site(s) into the folder “FileZilla import”.{extra}',
+        self._keep_msg = (f'Imported {len(res.added)} site(s) into the folder “{mod_sites.IMPORT_FOLDER}”.{extra}',
                           th.OK if res.added else th.RUST)
         self.msg.configure(text=self._keep_msg[0], text_color=self._keep_msg[1])
         if res.added:
