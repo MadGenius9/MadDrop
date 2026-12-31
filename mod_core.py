@@ -45,7 +45,7 @@ except Exception:
     paramiko = None
 
 APP_NAME = 'MadDrop'
-APP_VERSION = '3.2'
+APP_VERSION = '3.2.1'
 DEFAULT_PORTS = {'SFTP': 22, 'FTP': 21, 'FTPS': 21}
 PROTOCOLS = ['SFTP', 'FTP', 'FTPS']
 CHUNK = 262144
