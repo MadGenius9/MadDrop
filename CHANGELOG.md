@@ -1,5 +1,8 @@
 # Changelog
 
+## 3.2.2
+- **The version number** is next to the MadDrop name at the top of the window, and in the title bar.
+
 ## 3.2.1
 - **Update now** installs the update and restarts MadDrop without extra windows. Before, it could
   stop at an empty black window. If you have 3.1 or 3.2, install this version by hand once: download
