@@ -1288,6 +1288,45 @@ while (idle() or Counting.live) and time.time() < end:
 check('idle connections log out by themselves', not idle() and not Counting.live, (len(idle()), len(Counting.live)))
 core.POOL_IDLE = 120.0
 
+# ---- a host that splits its error texts over two lines without marking them as multi-line -------
+class SplitErrors(FTPHandler):
+    proto_cmds = {k: v for k, v in FTPHandler.proto_cmds.items() if k not in ('MLSD', 'MLST', 'MFMT')}
+
+    def respond(self, resp, *a, **k):
+        if resp.startswith('5'):
+            resp += '\r\nThe system cannot find the file specified.'
+        return super().respond(resp, *a, **k)
+
+
+import mod_tools as mt                                                 # noqa: E402
+
+split_srv = ThreadedFTPServer(('127.0.0.1', 0), type('HX', (SplitErrors,), {
+    'authorizer': auth, 'passive_ports': range(33700, 33800)}))
+threading.Thread(target=split_srv.serve_forever, daemon=True).start()
+SX = core.ConnectionSettings('FTP', '127.0.0.1', split_srv.socket.getsockname()[1], 'u', 'p')
+put(srv_path('Saves', 'admin.xml'), b'<admin/>')
+opened = []
+em = mt.EditManager(lambda: core.PooledRemote(SX), opener=lambda p: opened.append(read(p)),
+                    temp_root=os.path.join(D, 'edit'))
+try:
+    es = em.start('/Saves/admin.xml')
+    put(es.local, b'<admin changed="1"/>')
+    em.sync_now(es.key)
+    err = es.error
+except Exception as e:
+    err = repr(e)
+em.stop_all()
+check('Edit in place opens and saves on a host that splits its error texts over two lines',
+      opened == [b'<admin/>'] and not err and read(srv_path('Saves', 'admin.xml')) == b'<admin changed="1"/>',
+      (opened, err))
+r = core.make_remote(SX)
+r.connect()
+steps = [r.stat('/Saves/none.xml'), r.is_dir('/Saves'), r.is_dir('/Saves/admin.xml'), r.file_size('/Saves/admin.xml'),
+         [e.name for e in r.listdir('/Saves')], r.pwd()]
+r.close()
+check('... and every answer still belongs to its own command',
+      steps[0] is None and steps[1:4] == [True, False, 20] and steps[4] == ['admin.xml'], steps)
+
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
 print(f'{sum(results)}/{len(results)} passed')

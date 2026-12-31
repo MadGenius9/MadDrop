@@ -740,6 +740,9 @@ _SERVER_INFO: Dict[tuple, Tuple[str, str]] = {}
 _EARLY_REFUSED = set()        # (host, port) of servers that want the data connection before the command
 
 
+_REPLY = re.compile(r'[1-5]\d\d(?:[ -]|$)')        # how every FTP reply starts
+
+
 def _no_delay(sock):
     """Send small packets at once. By default TCP holds a small packet back while an earlier one is
     unconfirmed (Nagle), so a command sent right behind another waited a whole round trip."""
@@ -778,6 +781,16 @@ class _FtpLog:
             except Exception:
                 pass
         return line
+
+    def getmultiline(self):
+        """Some Windows game hosts break an error over two lines without marking it as a multi-line
+        reply: '550 ...' and then 'The system cannot find the file specified.' The second line must
+        not be taken for the answer to the next command. (Not for the welcome line: there it means
+        that this is not an FTP server at all.)"""
+        resp = super().getmultiline()
+        while self.welcome is not None and not _REPLY.match(resp):
+            resp = super().getmultiline()
+        return resp
 
     def _redundant(self, cmd: str) -> bool:
         up = cmd.upper()

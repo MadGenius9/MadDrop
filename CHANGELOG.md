@@ -19,6 +19,8 @@
 - **Fixes:**
   - An SSH key file chosen in the Connect window is now saved with the site.
   - The hover and drop-target highlights in the file lists now show over the striped rows.
+  - Edit in place, preview and other actions no longer fail with "error_proto: The system cannot find
+    the file specified" on Windows game hosts that split an error message over two lines.
 - **Renamed** ModDrop to MadDrop. It keeps the green crate icon and reads all your ModDrop sites,
   passwords and settings.
 - **Right-click menus** on both panes.
