@@ -648,6 +648,7 @@ class SyncDialog(BigDialog):
         direction, dele, junk = self.direction, bool(self.v_del.get()), bool(self.app.v_junk.get())
         cancel = self.cancel
         app = self.app
+        w = int(app.v_workers.get())
 
         def work():
             r = None
@@ -657,7 +658,8 @@ class SyncDialog(BigDialog):
 
                 def prog(side, folders, files, cur):
                     app.post(lambda: self._progress(side, folders, files, cur), self.sess)
-                items = sy.preview(local, r, remote, direction, junk, dele, cancel, prog)
+                items = sy.preview(local, r, remote, direction, junk, dele, cancel, prog,
+                                   lambda: core.make_remote(s), w)
                 app.post(lambda: self._compared(items), self.sess)
             except core.CancelledError:
                 app.post(lambda: self._compare_failed('Stopped.'), self.sess)

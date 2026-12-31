@@ -6,11 +6,13 @@ Covers: resume never appends to / keeps an older server file, resume still conti
 partial upload, resumed downloads don't keep an older local copy, downloads keep the server's
 date, sync compare catches same-size edits, a failed listing is not taken as an empty folder,
 and one failed date-set doesn't switch dates off for the rest of the job."""
+import datetime
 import errno
 import ftplib
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -976,6 +978,193 @@ check('... the Log says why', any('text mode' in l and 'build.bat' in l for l in
 check('... a file that is not text is never converted: it fails with the server\'s reason',
       [f for f, _ in res.failed] == ['MadColony/Source/tool.bat'] and 'Access denied' in res.failed[0][1]
       and got('tool.bat') is None, res.failed)
+
+# ---- speed: fewer round trips, and several connections for work one used to do alone ----------
+class SendsLog(Logs):
+    def __init__(self):
+        super().__init__()
+        self.scans = []
+        self.events = []
+
+    def scan_done(self, folders, files, skipped):
+        self.scans.append((folders, files))
+
+    def file_event(self, name, status, size):
+        self.events.append((name, status))
+
+
+r = core.make_remote(S)
+r.connect()
+with r.ftp.transfercmd('LIST /') as dc:
+    nodelay = [sk.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) for sk in (r.ftp.sock, dc)]
+r.close()
+check('small packets are not held back (TCP_NODELAY on control and data connections)', all(nodelay), nodelay)
+said = []
+r = core.make_remote(S)
+r.log = said.append
+r.connect()
+r.close()
+check('a further connection does not ask FEAT and PWD again',
+      not any(x.startswith(('> FEAT', '> PWD')) for x in said) and r._mlsd_ok and r.preserves_mtime, said)
+
+# a server tree with many folders: listed by all connections, reported once, nothing missing
+for i in range(24):
+    put(srv_path('Tree', f'a{i % 4}', f'b{i}', 'f.xml'), b'%d' % i)
+os.makedirs(srv_path('Tree', 'empty'))
+want = {os.path.relpath(os.path.join(c, f), srv_path('Tree')): read(os.path.join(c, f))
+        for c, _, fs in os.walk(srv_path('Tree')) for f in fs}
+listers = set()
+orig_listdir = core.FtpRemote.listdir
+
+
+def slow_listdir(self, path):
+    listers.add(threading.current_thread().name)
+    time.sleep(0.02)
+    if path.endswith('/a1/b5') and slow_listdir.refuse:
+        raise ftplib.error_perm('550 no')
+    return orig_listdir(self, path)
+
+
+slow_listdir.refuse = False
+core.FtpRemote.listdir = slow_listdir
+try:
+    for w in (1, 4):
+        listers.clear()
+        rep = SendsLog()
+        out = os.path.join(D, f'tree{w}')
+        res = core.Downloader(lambda: core.make_remote(S), rep, workers=w).run([('/Tree', True, 0)], out)
+        got = {os.path.relpath(os.path.join(c, f), os.path.join(out, 'Tree')): read(os.path.join(c, f))
+               for c, _, fs in os.walk(os.path.join(out, 'Tree')) for f in fs}
+        check(f'download of a folder tree, {w} connection(s): complete, scan reported once at the end',
+              got == want and not res.failed and rep.scans == [(30, 24)] and res.folders == 30
+              and os.path.isdir(os.path.join(out, 'Tree', 'empty')) and (len(listers) > 1) == (w > 1),
+              (res.failed, rep.scans, res.folders, len(listers)))
+    slow_listdir.refuse = True
+    res = core.Downloader(lambda: core.make_remote(S), Logs(), workers=4).run([('/Tree', True, 0)],
+                                                                             os.path.join(D, 'tree_bad'))
+    check('... a folder that cannot be listed is reported, the rest still arrives',
+          [f for f, _ in res.failed] == ['Tree/a1/b5/'] and len(res.downloaded) == 23, res.failed)
+    slow_listdir.refuse = False
+
+    r = core.make_remote(S)
+    r.connect()
+    alone = sy.scan_remote(r, '/Tree')
+    listers.clear()
+    helped = sy.scan_remote(r, '/Tree', make_remote=lambda: core.make_remote(S), workers=4)
+    check('sync compare: several connections list the server and see the same',
+          helped == alone and len(alone) == 53 and len(listers) > 1, (len(helped), len(listers)))
+
+    def refused():
+        raise ConnectionRefusedError('no more logins')
+    check('... a server that refuses extra logins is still listed completely',
+          sy.scan_remote(r, '/Tree', make_remote=refused, workers=4) == alone)
+    r.close()
+finally:
+    core.FtpRemote.listdir = orig_listdir
+
+# sync: server deletions go through delete_many; one that fails is reported under its own name
+put(srv_path('SyncDel', 'gone.xml'), b'x')
+put(srv_path('SyncDel', 'old', 'deep', 'x.xml'), b'x')
+put(srv_path('SyncDel', 'locked', 'deep', 'y.xml'), b'y')
+orig_remove = core.FtpRemote.remove
+
+
+def remove(self, path):
+    if path.endswith('y.xml'):
+        raise ftplib.error_perm('550 in use')
+    return orig_remove(self, path)
+
+
+core.FtpRemote.remove = remove
+try:
+    items = [sy.SyncItem('gone.xml', 'delete', 'delete_remote'), sy.SyncItem('old', 'delete', 'delete_remote', True),
+             sy.SyncItem('locked', 'delete', 'delete_remote', True)]
+    out = sy.apply(items, D, '/SyncDel', lambda: core.make_remote(S), workers=3)
+finally:
+    core.FtpRemote.remove = orig_remove
+check('sync deletes server files and folders; a failure is reported once, for the ticked item',
+      out.deleted == 2 and [f for f, _ in out.failed] == ['locked']
+      and sorted(os.listdir(srv_path('SyncDel'))) == ['locked'], (out.deleted, out.failed))
+
+# uploads: a big file does not wait behind the small ones
+pc19 = os.path.join(D, 'pc19', 'Mix')
+for i in range(30):
+    put(os.path.join(pc19, f'a{i:02d}.xml'), b'x' * 100)
+for n in ('y.bin', 'z.bin'):
+    put(os.path.join(pc19, n), os.urandom(core.BIG_FILE + 7))
+rep = SendsLog()
+up = core.Uploader(lambda: core.make_remote(S), rep, workers=3)
+res = up.run([pc19], '/')
+starts = [n for n, st in rep.events if st == 'start']
+check('a big file is sent alongside the small ones, not after them',
+      not res.failed and len(res.uploaded) == 32 and starts.index('Mix/y.bin') < 25
+      and all(read(srv_path('Mix', n)) == read(os.path.join(pc19, n)) for n in ('y.bin', 'z.bin'))
+      and up.big_busy == 0 and up.holding == 0, starts)
+
+# FTPS: the TLS hello goes out before the server's 150, and the end of an upload is confirmed by the
+# 226 alone - every byte must still arrive, and a refused command must not put replies out of step
+from cryptography import x509                                          # noqa: E402
+from cryptography.hazmat.primitives import hashes, serialization       # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec               # noqa: E402
+from pyftpdlib.handlers import TLS_FTPHandler                          # noqa: E402
+
+key = ec.generate_private_key(ec.SECP256R1())
+cn = x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, 'localtest')])
+now = datetime.datetime.now(datetime.timezone.utc)
+cert = (x509.CertificateBuilder().subject_name(cn).issuer_name(cn).public_key(key.public_key())
+        .serial_number(1).not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=2)).sign(key, hashes.SHA256()))
+pem = os.path.join(D, 'ftps.pem')
+put(pem, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                           serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
+
+
+class StrictOrderTLS(TLS_FTPHandler):
+    """Wants the data connection before the command, like StrictOrder."""
+
+    def ftp_STOR(self, file, mode='w'):
+        if self.data_channel is None:
+            self._shutdown_connecting_dtp()
+            self.respond('425 Open the data connection first.')
+            return
+        return super().ftp_STOR(file, mode)
+
+
+core.TRUST = core.TrustStore(Path(D) / 'known.json')
+for label, base in (('FTPS', TLS_FTPHandler), ('FTPS, server wanting the classic order', StrictOrderTLS)):
+    tls_srv = ThreadedFTPServer(('127.0.0.1', 0), type('HT', (base,), {
+        'authorizer': auth, 'certfile': pem, 'tls_control_required': True, 'tls_data_required': True,
+        'passive_ports': range(33300, 33500)}))
+    threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+    ST = core.ConnectionSettings('FTPS', '127.0.0.1', tls_srv.socket.getsockname()[1], 'u', 'p')
+    try:
+        core.make_remote(ST).connect()
+    except core.TrustError as e:
+        core.TRUST.accept(e.kind, e.host, e.port, e.fingerprint, e.key_type)
+    top = f'Tls{ST.port}'
+    pc20 = os.path.join(D, 'pc20', top)
+    for size in (0, 1, 16384, 16385, core.CHUNK, 3 * core.CHUNK + 5, 6000001):
+        put(os.path.join(pc20, f'{size}.bin'), os.urandom(size))
+    res = core.Uploader(lambda: core.make_remote(ST), Logs(), workers=3, retry_delay=0.1).run([pc20], '/')
+    back = core.Downloader(lambda: core.make_remote(ST), Logs(), workers=3, retry_delay=0.1).run(
+        [('/' + top, True, 0)], os.path.join(D, 'tls_back'))
+    same = [n for n in os.listdir(pc20) if read(os.path.join(pc20, n)) == read(srv_path(top, n))
+            == read(os.path.join(D, 'tls_back', top, n))]
+    check(f'{label}: uploads and downloads of every size are byte-identical',
+          len(same) == 7 and not res.failed and not back.failed, (sorted(same), res.failed, back.failed))
+r = core.make_remote(core.ConnectionSettings('FTPS', '127.0.0.1', ST.port, 'u', 'p'))
+r.connect()
+refusals = 0
+for _ in range(2):
+    try:
+        r.upload(os.path.join(pc20, '1.bin'), '/no/such/folder/1.bin', lambda n: None)
+    except ftplib.error_perm:
+        refusals += 1
+r.upload(os.path.join(pc20, '16385.bin'), f'/{top}/after.bin', lambda n: None)
+check('FTPS: after a refused upload the connection carries on in step',
+      refusals == 2 and read(srv_path(top, 'after.bin')) == read(os.path.join(pc20, '16385.bin'))
+      and r.pwd() == '/', refusals)
+r.close()
 
 srv.close_all()
 shutil.rmtree(D, ignore_errors=True)
