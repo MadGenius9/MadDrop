@@ -1109,7 +1109,7 @@ class App(*_BASES):
         self.apply_limits()
         ctk.set_appearance_mode(self.settings['appearance'])
         self.mode = self.settings['appearance']
-        self.title(th.APP_TITLE)
+        self.title(f'{th.APP_TITLE} {core.APP_VERSION}')
         self.geometry('1380x900')
         self.minsize(1120, 720)
         self.configure(fg_color=th.BG)
@@ -1269,8 +1269,8 @@ class App(*_BASES):
         ctk.CTkLabel(inner, text='', image=ctk.CTkImage(th.draw_logo(96), size=(38, 38))).pack(side='left', pady=10)
         ctk.CTkLabel(inner, text='Mad', font=self.f_logo, text_color=th.TEXT).pack(side='left', padx=(10, 0))
         ctk.CTkLabel(inner, text='Drop', font=self.f_logo, text_color=th.ACCENT).pack(side='left')
-        ctk.CTkLabel(inner, text=th.TAGLINE, font=self.f_small, text_color=th.MUTED).pack(side='left', padx=(14, 0),
-                                                                                         pady=(5, 0))
+        ctk.CTkLabel(inner, text=f'v{core.APP_VERSION}', font=self.f_small, text_color=th.MUTED).pack(
+            side='left', padx=(8, 0), pady=(5, 0))
         self.gear = ctk.CTkButton(inner, text='', image=self.icons.glyph('gear', 19), width=40, height=38,
                                   corner_radius=10, fg_color='transparent', hover_color=th.PANEL3,
                                   command=lambda: SettingsDialog(self).run())
@@ -1309,6 +1309,9 @@ class App(*_BASES):
                                        image=self.icons.glyph('pencil', 15), compound='left',
                                        command=self.open_editing)
         Tooltip(self.edit_pill, 'Files you opened for editing. Saves are uploaded automatically.')
+        # packed last, so a narrow window cuts the tagline and not the buttons
+        ctk.CTkLabel(inner, text=th.TAGLINE, font=self.f_small, text_color=th.MUTED).pack(side='left', padx=(14, 0),
+                                                                                         pady=(5, 0))
 
         # tab strip
         self.tabbar = ctk.CTkFrame(self, fg_color='transparent', height=38)
@@ -2891,7 +2894,7 @@ class App(*_BASES):
         if n:
             self.edit_pill.configure(text=f"Editing {n} file{'s' if n != 1 else ''}")
             if not shown:
-                self.edit_pill.pack(side='right', padx=(0, 10))
+                self.edit_pill.pack(side='right', padx=(0, 10), after=self.backups_btn)
         elif shown:
             self.edit_pill.pack_forget()
 
